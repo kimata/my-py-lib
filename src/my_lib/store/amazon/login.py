@@ -29,6 +29,7 @@ import my_lib.browser
 import my_lib.browser.helpers
 import my_lib.notify.slack
 import my_lib.store.amazon.captcha
+import my_lib.store.amazon.checkpoint
 import my_lib.store.captcha
 from my_lib.browser import Xpath
 from my_lib.store.amazon.credentials import AmazonLoginConfig
@@ -105,6 +106,11 @@ def _wait_for_footer(page: Page, *, _retry_count: int = 0) -> None:
             return
 
         raise
+
+    # パターン3: checkpoint ページ（「私は人間です」チェックボックス）。
+    # 通常のヘッダー・フッターを含むためフッター待機は成功してしまう。
+    if _retry_count < _MAX_ERROR_PAGE_RETRIES and my_lib.store.amazon.checkpoint.pass_checkpoint(page):
+        _wait_for_footer(page, _retry_count=_retry_count + 1)
 
 
 def _resolve_puzzle(
