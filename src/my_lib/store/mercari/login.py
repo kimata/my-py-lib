@@ -56,23 +56,24 @@ def _execute_impl(
     logging.info("ログインを行います。")
     page.goto(_LOGIN_URL)
 
-    # NOTE: ヘッダーのボタンは class がハッシュ化され aria-label も持たないため、
-    # ログイン状態に依らず存在するナビゲーションメニュー内のボタン描画を待つ。
-    page.wait_visible(Xpath('//div[contains(@class, "merNavigationTopMenu")]//button'))
+    # NOTE: ログイン状態を示すボタン（ログイン済み: account-button、未ログイン: 「ログイン」）の
+    # どちらかが描画されるまで待つ。これらは検索ボタン等より遅れて描画されるため、メニュー内の
+    # 任意のボタンを待つだけだと、ログイン済みなのに未ログインと誤判定することがある。
+    # なお、ボタンの文字列は子の span に入っているため、text() ではなく文字列値全体で判定する。
+    account_xpath = '//button[@data-testid="account-button"]'
+    login_xpath = '//div[contains(@class, "merNavigationTopMenu")]//button[normalize-space(.)="ログイン"]'
+    page.wait_visible(Xpath(f"{account_xpath} | {login_xpath}"))
 
     start_button = page.find(Xpath('//button[contains(text(), "はじめる")]'))
     if start_button is not None:
         start_button.click()
         time.sleep(1)
 
-    if page.exists(Xpath('//button[@data-testid="account-button"]')):
+    if page.exists(Xpath(account_xpath)):
         logging.info("既にログイン済みでした。")
         return
 
-    # NOTE: ボタンの文字列は子の span に入っているため、text() ではなく文字列値全体で判定する。
-    page.wait_clickable(
-        Xpath('//div[contains(@class, "merNavigationTopMenu")]//button[normalize-space(.)="ログイン"]')
-    ).click()
+    page.wait_clickable(Xpath(login_xpath)).click()
     page.wait_visible(Xpath('//h1[contains(text(), "ログイン")]'))
 
     _login_via_line(page, line_login, slack_config)
