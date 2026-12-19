@@ -23,6 +23,9 @@ from my_lib.browser.protocol import Page
 
 _LINE_LOGIN_TIMEOUT: float = 60.0
 
+# ヘッダーが未ログイン表示からログイン済み表示へ差し替わるのを待つ時間（秒）
+_LOGIN_STATE_SETTLE_TIMEOUT: float = 10.0
+
 _LOGIN_URL: str = "https://jp.mercari.com"
 
 
@@ -57,8 +60,7 @@ def _execute_impl(
     page.goto(_LOGIN_URL)
 
     # NOTE: ログイン状態を示すボタン（ログイン済み: account-button、未ログイン: 「ログイン」）の
-    # どちらかが描画されるまで待つ。これらは検索ボタン等より遅れて描画されるため、メニュー内の
-    # 任意のボタンを待つだけだと、ログイン済みなのに未ログインと誤判定することがある。
+    # どちらかが描画されるまで待つ（ヘッダーの描画完了の目印）。
     # なお、ボタンの文字列は子の span に入っているため、text() ではなく文字列値全体で判定する。
     account_xpath = '//button[@data-testid="account-button"]'
     login_xpath = '//div[contains(@class, "merNavigationTopMenu")]//button[normalize-space(.)="ログイン"]'
@@ -69,9 +71,15 @@ def _execute_impl(
         start_button.click()
         time.sleep(1)
 
-    if page.exists(Xpath(account_xpath)):
+    # NOTE: ログイン済みでも、ヘッダーは最初に未ログインの状態（「ログイン」ボタン）で描画され、
+    #       認証状態の取得後に account-button へ差し替わる。直後の判定だと未ログインと誤認し、
+    #       消えていく「ログイン」ボタンのクリック待ちでタイムアウトするため、差し替わりを少し待つ。
+    try:
+        page.wait_visible(Xpath(account_xpath), timeout=_LOGIN_STATE_SETTLE_TIMEOUT)
         logging.info("既にログイン済みでした。")
         return
+    except my_lib.browser.WaitTimeoutError:
+        pass
 
     page.wait_clickable(Xpath(login_xpath)).click()
     page.wait_visible(Xpath('//h1[contains(text(), "ログイン")]'))
