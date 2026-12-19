@@ -174,9 +174,13 @@ def _login_via_line(
     while deadline > 0:
         if page.exists(Xpath('//button[contains(normalize-space(.), "許可する")]')):
             page.wait_clickable(Xpath('//button[contains(normalize-space(.), "許可する")]')).click()
-            back = page.find(Xpath('//span[contains(normalize-space(.), "戻る")]'))
-            if back is not None:
-                back.click()
+            # NOTE: 許可後は友だち追加の確認ページ（「戻る」でメルカリに戻る）を挟む場合がある。
+            #       クリック直後はページ遷移中で、即時の DOM 参照は "Execution context was destroyed"
+            #       で失敗するため、遷移をまたいで再試行される wait_visible でどちらかの出現を待つ。
+            back_xpath = '//span[contains(normalize-space(.), "戻る")]'
+            page.wait_visible(Xpath(f'{back_xpath} | //h1[contains(text(), "電話番号の確認")]'))
+            if not page.exists(Xpath('//h1[contains(text(), "電話番号の確認")]')):
+                page.wait_clickable(Xpath(back_xpath)).click()
             break
         if page.exists(Xpath('//h1[contains(text(), "電話番号の確認")]')):
             break
