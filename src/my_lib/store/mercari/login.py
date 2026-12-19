@@ -56,7 +56,9 @@ def _execute_impl(
     logging.info("ログインを行います。")
     page.goto(_LOGIN_URL)
 
-    page.wait_visible(Xpath('//button[contains(@class, "iconButton") and @aria-label="お知らせ"]'))
+    # NOTE: ヘッダーのボタンは class がハッシュ化され aria-label も持たないため、
+    # ログイン状態に依らず存在するナビゲーションメニュー内のボタン描画を待つ。
+    page.wait_visible(Xpath('//div[contains(@class, "merNavigationTopMenu")]//button'))
 
     start_button = page.find(Xpath('//button[contains(text(), "はじめる")]'))
     if start_button is not None:
