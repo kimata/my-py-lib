@@ -27,6 +27,12 @@ def temp_dir(tmp_path: pathlib.Path) -> pathlib.Path:
     return tmp_path
 
 
+@pytest.fixture(autouse=True)
+def _no_park_settle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """閉じる前の退避待ちをテストでは省く"""
+    monkeypatch.setattr(my_lib.browser.backends.patchright.page, "PARK_SETTLE_SEC", 0)
+
+
 def _make_context(headless_ua: bool = False) -> unittest.mock.MagicMock:
     """Playwright BrowserContext のモック（初期タブ 1 つ付き）"""
     context = unittest.mock.MagicMock()
@@ -59,6 +65,41 @@ class TestPatchrightBrowserPageScope:
             raw = page.raw
             assert raw is not context.pages[0]  # 番人タブは外に出さない
             raw.close.assert_not_called()
+
+        raw.close.assert_called_once()
+
+    def test_page_is_parked_on_blank_before_close(self, temp_dir: pathlib.Path):
+        """閉じる前に about:blank へ退避する（unload 起因の attach を閉じる前に済ませる）"""
+        context = _make_context()
+        browser = self._browser(temp_dir, context)
+
+        with browser.page() as page:
+            raw = page.raw
+            raw.url = "https://example.com/"
+
+        calls = [c for c in raw.method_calls if c[0] in ("goto", "close")]
+        assert [c[0] for c in calls] == ["goto", "close"]
+        assert calls[0].args == ("about:blank",)
+
+    def test_blank_page_is_closed_without_parking(self, temp_dir: pathlib.Path):
+        context = _make_context()
+        browser = self._browser(temp_dir, context)
+
+        with browser.page() as page:
+            raw = page.raw
+            raw.url = "about:blank"
+
+        raw.goto.assert_not_called()
+        raw.close.assert_called_once()
+
+    def test_page_closes_even_if_parking_fails(self, temp_dir: pathlib.Path):
+        context = _make_context()
+        browser = self._browser(temp_dir, context)
+
+        with browser.page() as page:
+            raw = page.raw
+            raw.url = "https://example.com/"
+            raw.goto.side_effect = RuntimeError("Target crashed")
 
         raw.close.assert_called_once()
 

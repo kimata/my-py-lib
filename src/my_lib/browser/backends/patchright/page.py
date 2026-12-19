@@ -3,12 +3,26 @@
 Page は Browser の ``page()`` / ``tab()`` スコープ内でのみ存在し、スコープ終了時に
 ``close()`` でタブごと閉じられる。タブに紐づくリソース（CDP セッション・Frame・
 Dispatcher・Route・ElementHandle）は Playwright がタブ単位で解放する。
+
+閉じる前の about:blank 退避について:
+    サイトのページを表示したままタブを閉じると、unload を契機にサイトの service worker 等が
+    「閉じかけのタブ」へ attach されることがある（メルカリの GTM service worker、Amazon）。
+    Playwright の node ドライバは iframe / worker 以外のターゲットを
+    ``session.detach().catch(() => {})`` で切り離すが、親セッションが既に閉じていると失敗し、
+    子セッションを破棄しないまま接続のセッション表に残す。この子セッションが閉じたタブの
+    セッションを参照し続け、Patchright の RouteImpl がリクエストごとに登録して解除しない
+    ``Fetch.requestPaused`` リスナー経由で Page・Frame・Request・レスポンス本文が丸ごと
+    解放されなくなる（lens-fleama でドライバのヒープが 1 タブあたり 1〜2MB 増え、2〜3 日で
+    ``JavaScript heap out of memory`` により停止した実障害）。
+    そのため閉じる前に about:blank へ遷移し、unload 起因の attach をセッションが生きている
+    うちに済ませる。
 """
 
 from __future__ import annotations
 
 import contextlib
 import logging
+import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +40,13 @@ if TYPE_CHECKING:
 # 1 タブでこの回数を超えてナビゲーションしたら警告する。
 # タブの寿命は「1 つの作業」に限定する設計なので、超過はスコープが広すぎる兆候。
 NAVIGATION_WARN_THRESHOLD = 200
+
+_BLANK_URL = "about:blank"
+# about:blank への退避のタイムアウト（ミリ秒）。退避は解放のための補助なので短く切る。
+_PARK_TIMEOUT_MS = 5000
+# 退避後、unload 起因のターゲット attach / detach が落ち着くのを待つ時間（秒）。
+# 実測では 0 秒だと Amazon で取りこぼしが残り、0.5 秒で解消した。
+PARK_SETTLE_SEC = 0.5
 
 
 class PatchrightPage:
@@ -48,12 +69,26 @@ class PatchrightPage:
         """タブを閉じ、タブに紐づくリソースを解放する（Browser のスコープ終了時に呼ばれる）。"""
         with contextlib.suppress(Exception):
             self._registry.dispose_all()
+        self._park()
         if self._ua_session is not None:
             with contextlib.suppress(Exception):
                 self._ua_session.detach()
             self._ua_session = None
         with contextlib.suppress(Exception):
             self._page.close()
+
+    def _park(self) -> None:
+        """閉じる前に about:blank へ退避する（理由はモジュール冒頭の説明を参照）。"""
+        try:
+            if self._page.url == _BLANK_URL:
+                # 何も開いていないタブには unload で動くものが無い。
+                return
+            self._page.goto(_BLANK_URL, wait_until="domcontentloaded", timeout=_PARK_TIMEOUT_MS)
+        except Exception:
+            # NOTE: タブのクラッシュ等で退避できなくても、閉じる処理は続ける。
+            logging.debug("Failed to park page on about:blank before closing")
+            return
+        time.sleep(PARK_SETTLE_SEC)
 
     def goto(self, url: str) -> None:
         # ナビゲーション後のハンドルは使えないので、実行コンテキストが生きている間に全て解放する。
