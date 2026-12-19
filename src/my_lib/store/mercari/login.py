@@ -153,38 +153,50 @@ def _login_via_line(
     if "LINE Login" not in page.title:
         return
 
-    code = ""
+    number_xpath = '//p[contains(@class, "Number")]'
+    allow_xpath = '//button[contains(normalize-space(.), "許可する")]'
+    phone_xpath = '//h1[contains(text(), "電話番号の確認")]'
+
+    # NOTE: 認証済みの端末では LINE アプリでの認証番号入力が求められず、そのまま「許可する」や
+    #       「電話番号の確認」へ進む。その場合に Slack へ入力依頼を投げないよう、認証番号の表示と
+    #       先の画面のどれが現れるかを待ってから判定する。
     try:
-        number = page.wait_visible(Xpath('//p[contains(@class, "Number")]'), timeout=15)
-        code = number.text
+        page.wait_visible(Xpath(f"{number_xpath} | {allow_xpath} | {phone_xpath}"), timeout=15)
     except my_lib.browser.WaitTimeoutError:
         logging.warning("LINE 認証番号の要素が見つかりませんでした")
 
-    if not isinstance(slack_config, my_lib.notify.slack.SlackEmptyConfig):
-        my_lib.store.captcha.send_request_text_slack(
-            slack_config,
-            "LINE",
-            f"📱 LINE アプリで認証番号「{code}」を入力してください。",
-        )
-    logging.info("LINE アプリで認証番号「%s」を入力してください。", code)
+    if page.exists(Xpath(allow_xpath)) or page.exists(Xpath(phone_xpath)):
+        logging.info("LINE アプリでの認証番号入力なしでログインできました。")
+    else:
+        code = ""
+        if page.exists(Xpath(number_xpath)):
+            code = page.wait_visible(Xpath(number_xpath)).text
+
+        if not isinstance(slack_config, my_lib.notify.slack.SlackEmptyConfig):
+            my_lib.store.captcha.send_request_text_slack(
+                slack_config,
+                "LINE",
+                f"📱 LINE アプリで認証番号「{code}」を入力してください。",
+            )
+        logging.info("LINE アプリで認証番号「%s」を入力してください。", code)
 
     # NOTE: 「許可する」ボタンの出現、または「電話番号の確認」画面への遷移のいずれかを待つ。
     deadline = _LINE_LOGIN_TIMEOUT
     step = 2.0
     while deadline > 0:
-        if page.exists(Xpath('//button[contains(normalize-space(.), "許可する")]')):
-            page.wait_clickable(Xpath('//button[contains(normalize-space(.), "許可する")]')).click()
+        if page.exists(Xpath(allow_xpath)):
+            page.wait_clickable(Xpath(allow_xpath)).click()
             # NOTE: 許可後は友だち追加の確認ページ（「戻る」でメルカリに戻る）を挟む場合がある。
             #       クリック直後はページ遷移中で、即時の DOM 参照は "Execution context was destroyed"
             #       で失敗するため、遷移をまたいで再試行される wait_visible でどちらかの出現を待つ。
             back_xpath = '//span[contains(normalize-space(.), "戻る")]'
-            page.wait_visible(Xpath(f'{back_xpath} | //h1[contains(text(), "電話番号の確認")]'))
-            if not page.exists(Xpath('//h1[contains(text(), "電話番号の確認")]')):
+            page.wait_visible(Xpath(f"{back_xpath} | {phone_xpath}"))
+            if not page.exists(Xpath(phone_xpath)):
                 page.wait_clickable(Xpath(back_xpath)).click()
             break
-        if page.exists(Xpath('//h1[contains(text(), "電話番号の確認")]')):
+        if page.exists(Xpath(phone_xpath)):
             break
         time.sleep(step)
         deadline -= step
 
-    page.wait_visible(Xpath('//h1[contains(text(), "電話番号の確認")]'))
+    page.wait_visible(Xpath(phone_xpath))
