@@ -69,7 +69,10 @@ def _execute_impl(
         logging.info("既にログイン済みでした。")
         return
 
-    page.wait_clickable(Xpath('//button[contains(text(), "ログイン")]')).click()
+    # NOTE: ボタンの文字列は子の span に入っているため、text() ではなく文字列値全体で判定する。
+    page.wait_clickable(
+        Xpath('//div[contains(@class, "merNavigationTopMenu")]//button[normalize-space(.)="ログイン"]')
+    ).click()
     page.wait_visible(Xpath('//h1[contains(text(), "ログイン")]'))
 
     _login_via_line(page, line_login, slack_config)
