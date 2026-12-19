@@ -72,7 +72,8 @@ def iter_items_on_display(
     close_popup(page)
 
     _click_account_button_with_retry(page)
-    page.wait_clickable(Xpath('//a[contains(text(), "出品した商品")]')).click()
+    # NOTE: メニュー項目の文字列は子の div に入っており class もハッシュ化されているため、遷移先で特定する。
+    page.wait_clickable(Xpath('//a[@href="/mypage/listings"]')).click()
 
     page.wait_present(Xpath(_ITEM_LIST_XPATH))
 
