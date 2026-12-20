@@ -52,6 +52,18 @@ _PRICE_DATA_XPATH = '//div[contains(@class, "twister-plus-buying-options-price-d
 # このセクションが存在する場合、buybox は中古品を表示しているため新品価格の取得対象外とする
 _USED_BUY_SECTION_XPATH = '//div[@id="usedBuySection"]'
 
+# 価格表記に含まれる通貨記号・単位
+_PRICE_MARKER_PATTERN = re.compile(r"[¥￥円]")
+
+
+def _looks_like_price(text: str) -> bool:
+    """テキストが価格表記（通貨記号・単位を含む）かどうかを判定する.
+
+    a-color-price は価格だけでなく「残り1点 ご注文はお早めに」のような在庫表示にも
+    使われるため、通貨記号のないテキストを価格として解釈しないようにする。
+    """
+    return _PRICE_MARKER_PATTERN.search(text) is not None
+
 
 def _click_if_present(page: Page, xpath: str) -> bool:
     """指定 XPath の要素が存在すればクリックする（存在しなければ何もしない）。"""
@@ -178,6 +190,11 @@ def _fetch_price_impl(
             price_text = color_price_elems[0].text
             if price_text in {"現在在庫切れです。", "この商品は現在お取り扱いできません。"}:
                 logging.warning("Price is NOT displayed: %s", item.url)
+                item.price = 0
+                return True
+            if not _looks_like_price(price_text):
+                # 在庫表示（「残り1点 ご注文はお早めに」等）で、価格は表示されていない
+                logging.info('Price is NOT displayed (text="%s"): %s', price_text, item.url)
                 item.price = 0
                 return True
         elif len(no_item_elems) != 0:
