@@ -52,6 +52,15 @@ _PRICE_DATA_XPATH = '//div[contains(@class, "twister-plus-buying-options-price-d
 # このセクションが存在する場合、buybox は中古品を表示しているため新品価格の取得対象外とする
 _USED_BUY_SECTION_XPATH = '//div[@id="usedBuySection"]'
 
+# 購入ボックスの XPath
+# a-color-price は購入ボックスの外（カラー選択の在庫表示、「この商品には新しいモデルが
+# あります」欄の後継機種の価格など）にも使われるため、価格の探索は購入ボックス内に限定する
+_BUYBOX_XPATH = '//div[@id="buybox"]'
+
+# 推奨出品（カートボックスを獲得した出品）が無い場合の購入ボックスの XPath
+# この場合、購入ボックスには「すべての出品を見る」ボタンだけが表示され、価格は表示されない
+_UNQUALIFIED_BUYBOX_XPATH = '//div[@id="unqualifiedBuyBox"]'
+
 # 価格表記に含まれる通貨記号・単位
 _PRICE_MARKER_PATTERN = re.compile(r"[¥￥円]")
 
@@ -179,7 +188,7 @@ def _fetch_price_impl(
         break
 
     if price_text == "":
-        color_price_elems = page.find_all(Xpath('//span[contains(@class, "a-color-price")]'))
+        color_price_elems = page.find_all(Xpath(f'{_BUYBOX_XPATH}//span[contains(@class, "a-color-price")]'))
         no_item_elems = page.find_all(
             Xpath(
                 '//div[contains(@class, "a-box-inner") and contains(@class, "a-padding-medium")]'
@@ -198,6 +207,10 @@ def _fetch_price_impl(
                 item.price = 0
                 return True
         elif len(no_item_elems) != 0:
+            item.price = 0
+            return True
+        elif len(page.find_all(Xpath(_UNQUALIFIED_BUYBOX_XPATH))) != 0:
+            logging.info("Price is NOT displayed (no featured offer): %s", item.url)
             item.price = 0
             return True
         else:
