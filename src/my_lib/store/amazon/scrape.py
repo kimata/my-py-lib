@@ -15,6 +15,8 @@ Options:
 
 from __future__ import annotations
 
+import dataclasses
+import enum
 import io
 import json
 import logging
@@ -61,6 +63,10 @@ _BUYBOX_XPATH = '//div[@id="buybox"]'
 # この場合、購入ボックスには「すべての出品を見る」ボタンだけが表示され、価格は表示されない
 _UNQUALIFIED_BUYBOX_XPATH = '//div[@id="unqualifiedBuyBox"]'
 
+# 購入ボックスの状態ごとの XPath（_read_buybox で使用）
+_QUALIFIED_BUYBOX_XPATH = '//div[@id="qualifiedBuybox" or @id="desktop_qualifiedBuyBox"]'
+_OUT_OF_STOCK_BUYBOX_XPATH = '//div[@id="outOfStock"]'
+
 # 価格表記に含まれる通貨記号・単位
 _PRICE_MARKER_PATTERN = re.compile(r"[¥￥円]")
 
@@ -92,11 +98,11 @@ def _inner_html(element: Element) -> str | None:
     return str(result) if result is not None else None
 
 
-def _extract_outlet_price_from_json(page: Page) -> int | None:
-    """ページ内のJSON価格データからアウトレット価格（USED）を取得する.
+def _extract_price_from_json(page: Page, buying_option_type: str) -> int | None:
+    """ページ内のJSON価格データから、指定した種別（NEW / USED）の価格を取得する.
 
     Returns:
-        アウトレット価格。取得できない場合は None
+        価格。取得できない場合は None
     """
     try:
         elems = page.find_all(Xpath(_PRICE_DATA_XPATH))
@@ -109,11 +115,79 @@ def _extract_outlet_price_from_json(page: Page) -> int | None:
 
         data = json.loads(inner_html)
         for item in data.get("desktop_buybox_group_1", []):
-            if item.get("buyingOptionType") == "USED":
+            if item.get("buyingOptionType") == buying_option_type:
                 return int(item["priceAmount"])
     except (json.JSONDecodeError, KeyError, ValueError):
-        logging.debug("Failed to extract outlet price from JSON")
+        logging.debug("Failed to extract %s price from JSON", buying_option_type)
     return None
+
+
+def _extract_outlet_price_from_json(page: Page) -> int | None:
+    """ページ内のJSON価格データからアウトレット価格（USED）を取得する.
+
+    Returns:
+        アウトレット価格。取得できない場合は None
+    """
+    return _extract_price_from_json(page, "USED")
+
+
+class _BuyboxState(enum.StrEnum):
+    """購入ボックスの状態."""
+
+    QUALIFIED = "qualified"  # 推奨出品があり、価格が表示されている
+    USED_ONLY = "used_only"  # 中古品だけが表示されている
+    UNQUALIFIED = "unqualified"  # 推奨出品が無く、「すべての出品を見る」だけが表示されている
+    OUT_OF_STOCK = "out_of_stock"  # 在庫切れ・取り扱いなし
+    UNKNOWN = "unknown"  # 上記のどれにも当てはまらない
+
+
+@dataclasses.dataclass(frozen=True)
+class _BuyboxReading:
+    """購入ボックスの状態と、そこから読み取った新品価格."""
+
+    state: _BuyboxState
+    new_price: int | None  # 新品価格。新品の価格が表示されていない場合は None
+
+
+def _read_buybox(page: Page) -> _BuyboxReading:
+    """購入ボックスの状態を判定し、その状態に対応する構造化データから新品価格を読み取る.
+
+    価格らしい見た目の要素をページから探すのではなく、まず購入ボックスの状態を確定し、
+    価格が表示される状態のときだけ、購入ボックス用のJSON価格データを読む。
+    """
+    if page.find_all(Xpath(_USED_BUY_SECTION_XPATH)):
+        return _BuyboxReading(_BuyboxState.USED_ONLY, None)
+    if page.find_all(Xpath(_OUT_OF_STOCK_BUYBOX_XPATH)):
+        return _BuyboxReading(_BuyboxState.OUT_OF_STOCK, None)
+    if page.find_all(Xpath(_UNQUALIFIED_BUYBOX_XPATH)):
+        return _BuyboxReading(_BuyboxState.UNQUALIFIED, None)
+    if page.find_all(Xpath(_QUALIFIED_BUYBOX_XPATH)):
+        return _BuyboxReading(_BuyboxState.QUALIFIED, _extract_price_from_json(page, "NEW"))
+    return _BuyboxReading(_BuyboxState.UNKNOWN, None)
+
+
+def _compare_with_buybox_reading(page: Page, item: AmazonItem) -> None:
+    """従来方式で取得した価格を、購入ボックスの状態から読み取った価格と突き合わせる.
+
+    NOTE: 状態判定方式（_read_buybox）へ切り替える前の並走確認用。item は変更せず、
+    食い違いをログに出すだけ。
+    """
+    try:
+        reading = _read_buybox(page)
+    except my_lib.browser.BrowserError:
+        logging.debug("Failed to read buybox: %s", item.url)
+        return
+
+    legacy_price = item.price or 0
+    buybox_price = reading.new_price or 0
+    if reading.state is _BuyboxState.UNKNOWN or legacy_price != buybox_price:
+        logging.warning(
+            "Buybox reading mismatch: legacy=%d, buybox=%d (state=%s): %s",
+            legacy_price,
+            buybox_price,
+            reading.state.value,
+            item.url,
+        )
 
 
 def _fetch_price_impl(
@@ -301,7 +375,8 @@ def fetch_price(
         page.goto(item.url)
         _wait_for_product_page(page)
 
-        _fetch_price_impl(page, slack_config, item)
+        if _fetch_price_impl(page, slack_config, item):
+            _compare_with_buybox_reading(page, item)
 
         if dump_path is not None and (item.price is None or item.price == 0):
             my_lib.browser.helpers.dump_page(
