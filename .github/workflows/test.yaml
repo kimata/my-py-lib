@@ -81,7 +81,7 @@ jobs:
                   path: reports
 
             - name: Upload artifact
-              uses: actions/upload-pages-artifact@v3
+              uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
               if: matrix.python-version == '3.12'
               with:
                   path: reports
