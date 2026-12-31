@@ -22,9 +22,7 @@ import json
 import logging
 import pathlib
 import random
-import re
 import time
-import traceback
 from typing import TYPE_CHECKING
 
 import PIL.Image
@@ -54,11 +52,6 @@ _PRICE_DATA_XPATH = '//div[contains(@class, "twister-plus-buying-options-price-d
 # このセクションが存在する場合、buybox は中古品を表示しているため新品価格の取得対象外とする
 _USED_BUY_SECTION_XPATH = '//div[@id="usedBuySection"]'
 
-# 購入ボックスの XPath
-# a-color-price は購入ボックスの外（カラー選択の在庫表示、「この商品には新しいモデルが
-# あります」欄の後継機種の価格など）にも使われるため、価格の探索は購入ボックス内に限定する
-_BUYBOX_XPATH = '//div[@id="buybox"]'
-
 # 推奨出品（カートボックスを獲得した出品）が無い場合の購入ボックスの XPath
 # この場合、購入ボックスには「すべての出品を見る」ボタンだけが表示され、価格は表示されない
 _UNQUALIFIED_BUYBOX_XPATH = '//div[@id="unqualifiedBuyBox"]'
@@ -66,18 +59,6 @@ _UNQUALIFIED_BUYBOX_XPATH = '//div[@id="unqualifiedBuyBox"]'
 # 購入ボックスの状態ごとの XPath（_read_buybox で使用）
 _QUALIFIED_BUYBOX_XPATH = '//div[@id="qualifiedBuybox" or @id="desktop_qualifiedBuyBox"]'
 _OUT_OF_STOCK_BUYBOX_XPATH = '//div[@id="outOfStock"]'
-
-# 価格表記に含まれる通貨記号・単位
-_PRICE_MARKER_PATTERN = re.compile(r"[¥￥円]")
-
-
-def _looks_like_price(text: str) -> bool:
-    """テキストが価格表記（通貨記号・単位を含む）かどうかを判定する.
-
-    a-color-price は価格だけでなく「残り1点 ご注文はお早めに」のような在庫表示にも
-    使われるため、通貨記号のないテキストを価格として解釈しないようにする。
-    """
-    return _PRICE_MARKER_PATTERN.search(text) is not None
 
 
 def _click_if_present(page: Page, xpath: str) -> bool:
@@ -154,6 +135,10 @@ def _read_buybox(page: Page) -> _BuyboxReading:
 
     価格らしい見た目の要素をページから探すのではなく、まず購入ボックスの状態を確定し、
     価格が表示される状態のときだけ、購入ボックス用のJSON価格データを読む。
+
+    a-color-price などの見た目のクラスは、購入ボックスの外（カラー選択の在庫表示、
+    「この商品には新しいモデルがあります」欄の後継機種の価格など）にも使われるため、
+    価格の手がかりにはしない。
     """
     if page.find_all(Xpath(_USED_BUY_SECTION_XPATH)):
         return _BuyboxReading(_BuyboxState.USED_ONLY, None)
@@ -166,28 +151,22 @@ def _read_buybox(page: Page) -> _BuyboxReading:
     return _BuyboxReading(_BuyboxState.UNKNOWN, None)
 
 
-def _compare_with_buybox_reading(page: Page, item: AmazonItem) -> None:
-    """従来方式で取得した価格を、購入ボックスの状態から読み取った価格と突き合わせる.
-
-    NOTE: 状態判定方式（_read_buybox）へ切り替える前の並走確認用。item は変更せず、
-    食い違いをログに出すだけ。
-    """
-    try:
-        reading = _read_buybox(page)
-    except my_lib.browser.BrowserError:
-        logging.debug("Failed to read buybox: %s", item.url)
-        return
-
-    legacy_price = item.price or 0
-    buybox_price = reading.new_price or 0
-    if reading.state is _BuyboxState.UNKNOWN or legacy_price != buybox_price:
-        logging.warning(
-            "Buybox reading mismatch: legacy=%d, buybox=%d (state=%s): %s",
-            legacy_price,
-            buybox_price,
-            reading.state.value,
-            item.url,
-        )
+def _notify_price_fetch_failure(
+    page: Page,
+    slack_config: my_lib.notify.slack.HasErrorConfig | my_lib.notify.slack.SlackEmptyConfig,
+    item: AmazonItem,
+    detail: str,
+) -> None:
+    """価格を取得できなかったことを、スクリーンショット付きで通知する."""
+    my_lib.notify.slack.error_with_image(
+        slack_config,
+        "価格取得に失敗",
+        f"{item.url}\n{detail}",
+        my_lib.notify.slack.AttachImage(
+            data=PIL.Image.open(io.BytesIO(page.screenshot())),
+            text="スクリーンショット",
+        ),
+    )
 
 
 def _fetch_price_impl(
@@ -197,25 +176,13 @@ def _fetch_price_impl(
 ) -> bool:
     """価格情報を取得して item を更新する.
 
+    購入ボックスの状態を判定し（_read_buybox）、新品の価格が表示される状態のときだけ価格を
+    設定する。それ以外の状態では、ページ内に価格らしい表示があっても価格を探さない。
+
     Returns:
         True: 正常に処理完了（価格取得成功または在庫切れ）
         False: ページ読み込み失敗
     """
-    PRICE_ELEM_LIST: list[dict[str, str]] = [
-        {
-            "xpath": '//span[contains(@class, "apexPriceToPay")]/span[@aria-hidden]',
-            "type": "html",
-        },
-        {
-            "xpath": '//span[contains(@class, "priceToPay")]/span[@aria-hidden]',
-            "type": "text",
-        },
-        {
-            "xpath": '//span[contains(@class, "priceBlockBuyingPriceString")]',
-            "type": "text",
-        },
-    ]
-
     if len(page.find_all(Xpath('//b[@class="h1" and contains(text(), "ご迷惑")]'))) != 0:
         logging.warning("Failed to load page: %s", item.url)
         time.sleep(5)
@@ -239,101 +206,38 @@ def _fetch_price_impl(
     except StopIteration:
         logging.debug("Failed to fetch category")
 
-    # 中古品セクションが存在する場合、新品価格は取得対象外
-    if len(page.find_all(Xpath(_USED_BUY_SECTION_XPATH))) > 0:
-        logging.info("Used item detected (usedBuySection), skipping price: %s", item.url)
-        item.price = 0
-        return True
-
-    price_text = ""
-    for price_elem in PRICE_ELEM_LIST:
-        elements = page.find_all(Xpath(price_elem["xpath"]))
-        if len(elements) == 0:
-            continue
-
-        logging.debug('xpath: "%s', price_elem["xpath"])
-
-        if price_elem["type"] == "html":
-            inner_html = _inner_html(elements[0])
-            if inner_html is not None:
-                price_text = inner_html.strip()
-        else:
-            price_text = elements[0].text
-        break
-
-    if price_text == "":
-        color_price_elems = page.find_all(Xpath(f'{_BUYBOX_XPATH}//span[contains(@class, "a-color-price")]'))
-        no_item_elems = page.find_all(
-            Xpath(
-                '//div[contains(@class, "a-box-inner") and contains(@class, "a-padding-medium")]'
-                '/span[contains(text(), "ありません")]'
-            )
-        )
-        if len(color_price_elems) != 0:
-            price_text = color_price_elems[0].text
-            if price_text in {"現在在庫切れです。", "この商品は現在お取り扱いできません。"}:
-                logging.warning("Price is NOT displayed: %s", item.url)
-                item.price = 0
-                return True
-            if not _looks_like_price(price_text):
-                # 在庫表示（「残り1点 ご注文はお早めに」等）で、価格は表示されていない
-                logging.info('Price is NOT displayed (text="%s"): %s', price_text, item.url)
-                item.price = 0
-                return True
-        elif len(no_item_elems) != 0:
+    reading = _read_buybox(page)
+    match reading.state:
+        case _BuyboxState.USED_ONLY:
+            logging.info("Used item detected (usedBuySection), skipping price: %s", item.url)
             item.price = 0
-            return True
-        elif len(page.find_all(Xpath(_UNQUALIFIED_BUYBOX_XPATH))) != 0:
+        case _BuyboxState.OUT_OF_STOCK:
+            logging.info("Price is NOT displayed (out of stock): %s", item.url)
+            item.price = 0
+        case _BuyboxState.UNQUALIFIED:
             logging.info("Price is NOT displayed (no featured offer): %s", item.url)
             item.price = 0
-            return True
-        else:
-            logging.warning("Unable to fetch price: %s", item.url)
+        case _BuyboxState.QUALIFIED if reading.new_price is not None:
+            item.price = reading.new_price
 
-            my_lib.notify.slack.error_with_image(
-                slack_config,
-                "価格取得に失敗",
-                f"{item.url}\nprice_text='{price_text}'",
-                my_lib.notify.slack.AttachImage(
-                    data=PIL.Image.open(io.BytesIO(page.screenshot())),
-                    text="スクリーンショット",
-                ),
-            )
+            # buybox が Amazonアウトレットの場合、outlet_price を取得
+            # NOTE: buybox が新品の場合、「その他の出品者」にあるアウトレット価格は取得されない
+            if len(page.find_all(Xpath(_AMAZON_OUTLET_SELLER_XPATH))) > 0:
+                # JSONデータから USED 価格を取得（新品とアウトレットが混在する場合に対応）
+                outlet_price = _extract_outlet_price_from_json(page)
+                if outlet_price is not None:
+                    item.outlet_price = outlet_price
+                    logging.debug("Amazon Outlet price from JSON: %d", item.outlet_price)
+                else:
+                    # JSONデータに USED 価格がない場合はbuybox価格を使用
+                    item.outlet_price = item.price
+                    logging.debug("Amazon Outlet price from buybox: %d", item.outlet_price)
+        case _BuyboxState.QUALIFIED | _BuyboxState.UNKNOWN:
+            # 購入ボックスの状態を判定できない、または価格が表示される状態なのに
+            # JSON価格データから新品価格を読めない（ページ構成の変更の可能性がある）
+            logging.warning("Unable to fetch price (buybox=%s): %s", reading.state.value, item.url)
+            _notify_price_fetch_failure(page, slack_config, item, f"buybox={reading.state.value}")
             item.price = 0
-            return True
-
-    try:
-        m = re.match(r".*?(\d{1,3}(?:,\d{3})*)", re.sub(r"[^0-9][0-9]+個", "", price_text))
-        if m is None:
-            raise ValueError(f"Failed to parse price: {price_text}")
-        item.price = int(m.group(1).replace(",", ""))
-
-        # buybox が Amazonアウトレットの場合、outlet_price を取得
-        # NOTE: buybox が新品の場合、「その他の出品者」にあるアウトレット価格は取得されない
-        if len(page.find_all(Xpath(_AMAZON_OUTLET_SELLER_XPATH))) > 0:
-            # JSONデータから USED 価格を取得（新品とアウトレットが混在する場合に対応）
-            outlet_price = _extract_outlet_price_from_json(page)
-            if outlet_price is not None:
-                item.outlet_price = outlet_price
-                logging.debug("Amazon Outlet price from JSON: %d", item.outlet_price)
-            else:
-                # JSONデータがない場合はbuybox価格を使用
-                item.outlet_price = item.price
-                logging.debug("Amazon Outlet price from buybox: %d", item.outlet_price)
-    except Exception:
-        logging.warning('Unable to parse "%s": %s.', price_text, item.url)
-
-        my_lib.notify.slack.error_with_image(
-            slack_config,
-            "価格取得に失敗",
-            f"{item.url}\n{traceback.format_exc()}",
-            my_lib.notify.slack.AttachImage(
-                data=PIL.Image.open(io.BytesIO(page.screenshot())),
-                text="スクリーンショット",
-            ),
-        )
-        item.price = 0
-        return True
 
     return True
 
@@ -375,8 +279,7 @@ def fetch_price(
         page.goto(item.url)
         _wait_for_product_page(page)
 
-        if _fetch_price_impl(page, slack_config, item):
-            _compare_with_buybox_reading(page, item)
+        _fetch_price_impl(page, slack_config, item)
 
         if dump_path is not None and (item.price is None or item.price == 0):
             my_lib.browser.helpers.dump_page(
