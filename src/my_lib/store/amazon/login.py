@@ -21,6 +21,7 @@ import logging
 import pathlib
 import random
 import time
+import urllib.parse
 from typing import TYPE_CHECKING
 
 import PIL.Image
@@ -57,6 +58,18 @@ _503_ERROR_TITLE = "ご迷惑をおかけしています"
 _503_CONTINUE_LINK_XPATH = '//a[contains(@href, "ref=cs_503_link")]'
 
 _MAX_ERROR_PAGE_RETRIES = 2
+
+# メール入力欄。Cookie の無い新規セッションには「サインインまたはアカウントを作成」
+# ページが返り、欄は id="ap_email_login" のまま type="text" になる(2026-12-31 に確認)。
+# type で絞ると欄が見つからず何も入力せずに失敗するため、id だけで一致させる。
+_EMAIL_INPUT_XPATH = '//input[@id="ap_email_login" or @id="ap_email"]'
+
+# パスキー選択画面の「パスワードでサインイン」リンク
+_PASSWORD_CHALLENGE_LINK_XPATH = '//a[contains(@href, "selectedChallengeType=password")]'  # noqa: S105
+
+# パスワード送信ボタン。新規セッション向けの /ax/claim/auth のパスワード画面では
+# id="signInSubmit" が無く aria-labelledby だけになる(2026-12-31 に確認)。
+_SIGNIN_SUBMIT_XPATH = '//input[@id="signInSubmit" or @aria-labelledby="signInSubmit-announce"]'
 
 
 def _find(page: Page, xpath: str) -> Element:
@@ -136,13 +149,9 @@ def _handle_email_input(
     login_config: AmazonLoginConfig,
 ) -> None:
     """メールアドレス入力処理"""
-    # Cookie の無い新規セッションには「サインインまたはアカウントを作成」ページが返り、
-    # 入力欄は id="ap_email_login" のまま type="text" になる(2026-12-31 に確認)。
-    # type で絞ると欄が見つからず何も入力せずに失敗するため、id だけで一致させる。
-    email_xpath = '//input[@id="ap_email_login" or @id="ap_email"]'
-    if page.exists(Xpath(email_xpath), visible=False):
+    if page.exists(Xpath(_EMAIL_INPUT_XPATH), visible=False):
         logging.debug("Input email")
-        email_input = _find(page, email_xpath)
+        email_input = _find(page, _EMAIL_INPUT_XPATH)
         email_input.clear()
         email_input.type(login_config.user)
 
@@ -150,6 +159,29 @@ def _handle_email_input(
         if page.exists(Xpath('//input[@type="submit"]'), visible=False):
             _find(page, '//input[@type="submit"]').click()
             time.sleep(3)
+
+
+def _select_password_challenge(page: Page) -> None:
+    """パスキー選択画面ならパスワードでのサインインへ切り替える。
+
+    Cookie の無い新規セッションではメール入力の後に「パスキーを使う」画面
+    (パスキー / パスワード / SMS コードの選択)が返る(2026-12-31 に確認)。
+    パスワード欄が無く選択リンクだけがあるので、パスワードの導線へ遷移する。
+    リンクのクリックでは遷移しないため href へ直接移動する。
+    """
+    if page.exists(Xpath('//input[@id="ap_password"]'), visible=False):
+        return
+
+    link = page.find(Xpath(_PASSWORD_CHALLENGE_LINK_XPATH))
+    if link is None:
+        return
+    href = link.attr("href")
+    if not href:
+        return
+
+    logging.info("パスキー選択画面を検出、パスワードでのサインインへ切り替えます")
+    page.goto(urllib.parse.urljoin(page.url, href))
+    _wait_for_footer(page)
 
 
 def _handle_password_input(
@@ -186,7 +218,7 @@ def _handle_password_input(
     time.sleep(0.1)
 
     logging.debug("Click submit")
-    _find(page, '//input[@id="signInSubmit"]').click()
+    _find(page, _SIGNIN_SUBMIT_XPATH).click()
 
     _wait_for_footer(page)
 
@@ -302,6 +334,7 @@ def _execute_impl(
         _resolve_puzzle(page, slack_config)
 
     _handle_email_input(page, login_config)
+    _select_password_challenge(page)
     _handle_password_input(page, login_config, slack_config)
 
     _handle_quiz(page, slack_config, login_config.dump_path)
