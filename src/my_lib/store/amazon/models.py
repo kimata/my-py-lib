@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+import enum
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +19,13 @@ class SearchResultItem:
     thumb_url: str | None
 
 
+class Availability(enum.StrEnum):
+    """商品ページから判定した新品の販売状況."""
+
+    IN_STOCK = "in_stock"  # 価格が表示されている
+    OUT_OF_STOCK = "out_of_stock"  # 在庫切れ・取り扱いなし・中古のみ、と表示されている
+
+
 @dataclass  # NOTE: scrape.py で price/category を更新するため frozen=False
 class AmazonItem:
     """Amazon 商品情報."""
@@ -30,6 +38,9 @@ class AmazonItem:
     category: str | None = None
     stock: int | None = None
     outlet_price: int | None = None
+    # scrape.fetch_price が設定する。None は未取得、または販売状況を判定できなかったことを表す
+    # （ページ読み込み失敗・価格要素が見つからない等）。
+    availability: Availability | None = None
 
     @classmethod
     def from_asin(cls, asin: str) -> AmazonItem:
@@ -52,6 +63,7 @@ class AmazonItem:
             thumb_url=data.get("thumb_url"),
             category=data.get("category"),
             stock=data.get("stock"),
+            availability=Availability(data["availability"]) if data.get("availability") else None,
         )
 
     def to_dict(self) -> dict[str, Any]:

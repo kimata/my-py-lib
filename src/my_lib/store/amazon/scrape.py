@@ -31,7 +31,7 @@ import my_lib.browser
 import my_lib.browser.helpers
 import my_lib.notify.slack
 from my_lib.browser import Page, Xpath
-from my_lib.store.amazon.models import AmazonItem
+from my_lib.store.amazon.models import AmazonItem, Availability
 
 if TYPE_CHECKING:
     from typing import Any
@@ -179,6 +179,9 @@ def _fetch_price_impl(
     購入ボックスの状態を判定し（_read_buybox）、新品の価格が表示される状態のときだけ価格を
     設定する。それ以外の状態では、ページ内に価格らしい表示があっても価格を探さない。
 
+    販売状況 (item.availability) も購入ボックスの状態から決める。推奨出品が無い場合は、
+    他の出品者が新品を販売している可能性があるため、判定しない (None) 。
+
     Returns:
         True: 正常に処理完了（価格取得成功または在庫切れ）
         False: ページ読み込み失敗
@@ -211,14 +214,17 @@ def _fetch_price_impl(
         case _BuyboxState.USED_ONLY:
             logging.info("Used item detected (usedBuySection), skipping price: %s", item.url)
             item.price = 0
+            item.availability = Availability.OUT_OF_STOCK
         case _BuyboxState.OUT_OF_STOCK:
             logging.info("Price is NOT displayed (out of stock): %s", item.url)
             item.price = 0
+            item.availability = Availability.OUT_OF_STOCK
         case _BuyboxState.UNQUALIFIED:
             logging.info("Price is NOT displayed (no featured offer): %s", item.url)
             item.price = 0
         case _BuyboxState.QUALIFIED if reading.new_price is not None:
             item.price = reading.new_price
+            item.availability = Availability.IN_STOCK
 
             # buybox が Amazonアウトレットの場合、outlet_price を取得
             # NOTE: buybox が新品の場合、「その他の出品者」にあるアウトレット価格は取得されない
@@ -275,6 +281,8 @@ def fetch_price(
     | my_lib.notify.slack.SlackEmptyConfig = _DEFAULT_SLACK_CONFIG,
     dump_path: pathlib.Path | None = None,
 ) -> AmazonItem:
+    # 前回の判定を持ち越さない（取得に失敗したら「判定できず」のままにする）
+    item.availability = None
     try:
         page.goto(item.url)
         _wait_for_product_page(page)

@@ -13,12 +13,13 @@ import pytest
 
 import my_lib.browser
 import my_lib.notify.slack
-from my_lib.store.amazon.models import AmazonItem
+from my_lib.store.amazon.models import AmazonItem, Availability
 from my_lib.store.amazon.scrape import (
     _BuyboxReading,
     _BuyboxState,
     _fetch_price_impl,
     _read_buybox,
+    fetch_price,
 )
 
 
@@ -187,3 +188,87 @@ class TestFetchPriceImpl:
 
         assert result is False
         assert item.price is None
+
+
+class TestFetchPriceImplAvailability:
+    """_fetch_price_impl が販売状況 (availability) を設定することのテスト"""
+
+    def _run(self, html: str) -> AmazonItem:
+        item = AmazonItem.from_asin("B0CGR586KV")
+        with unittest.mock.patch("my_lib.store.amazon.scrape._notify_price_fetch_failure"):
+            _fetch_price_impl(_page_from_html(html), my_lib.notify.slack.SlackEmptyConfig(), item)
+        return item
+
+    def test_price_displayed_is_in_stock(self):
+        item = self._run(_QUALIFIED_HTML)
+
+        assert item.price == 14000
+        assert item.availability is Availability.IN_STOCK
+
+    @pytest.mark.parametrize(
+        "buybox",
+        [
+            '<div id="outOfStock"><span>現在在庫切れです。</span></div>',
+            '<div id="outOfStock"><span>この商品は現在お取り扱いできません。</span></div>',
+            '<div id="usedOnlyBuybox"><div id="usedBuySection">￥25,000</div></div>',
+        ],
+    )
+    def test_out_of_stock(self, buybox: str):
+        """在庫切れ・取り扱いなし・中古のみのページは、新品の販売なしと判定する"""
+        item = self._run(_buybox_html(buybox))
+
+        assert item.price == 0
+        assert item.availability is Availability.OUT_OF_STOCK
+
+    def test_no_featured_offer_is_undetermined(self):
+        """推奨出品が無いページは、他の出品者が販売している可能性があるため判定しない"""
+        item = self._run(_buybox_html('<div id="unqualifiedBuyBox">すべての出品を見る</div>'))
+
+        assert item.price == 0
+        assert item.availability is None
+
+    @pytest.mark.parametrize("buybox", ["", _QUALIFIED_BUYBOX])
+    def test_price_fetch_failure_is_undetermined(self, buybox: str):
+        """購入ボックスの状態を判定できない・新品価格を読めないページは、販売状況を判定しない"""
+        item = self._run(_buybox_html(buybox))
+
+        assert item.price == 0
+        assert item.availability is None
+
+    def test_error_page_is_undetermined(self):
+        item = AmazonItem.from_asin("B0CGR586KV")
+        page = _page_from_html('<html><body><b class="h1">ご迷惑をおかけしています！</b></body></html>')
+
+        with unittest.mock.patch("time.sleep"):
+            assert _fetch_price_impl(page, my_lib.notify.slack.SlackEmptyConfig(), item) is False
+
+        assert item.availability is None
+
+
+class TestFetchPriceResetsAvailability:
+    def test_failed_load_clears_previous_availability(self):
+        """ページを開けなかったときは、前回の判定を残さない"""
+        item = AmazonItem.from_asin("B0CGR586KV")
+        item.availability = Availability.OUT_OF_STOCK
+        page = unittest.mock.MagicMock()
+        page.goto.side_effect = RuntimeError("navigation failed")
+
+        result = fetch_price(page, item)
+
+        assert result.availability is None
+
+
+class TestAmazonItemAvailabilitySerialization:
+    def test_round_trip(self):
+        item = AmazonItem.from_asin("B0CGR586KV")
+        item.availability = Availability.OUT_OF_STOCK
+
+        data = item.to_dict()
+
+        assert data["availability"] == "out_of_stock"
+        assert AmazonItem.parse(data).availability is Availability.OUT_OF_STOCK
+
+    def test_absent_when_undetermined(self):
+        item = AmazonItem.from_asin("B0CGR586KV")
+        assert "availability" not in item.to_dict()
+        assert AmazonItem.parse(item.to_dict()).availability is None
