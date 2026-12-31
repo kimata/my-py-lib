@@ -136,7 +136,10 @@ def _handle_email_input(
     login_config: AmazonLoginConfig,
 ) -> None:
     """メールアドレス入力処理"""
-    email_xpath = '//input[@type="email" and (@id="ap_email_login" or @id="ap_email")]'
+    # Cookie の無い新規セッションには「サインインまたはアカウントを作成」ページが返り、
+    # 入力欄は id="ap_email_login" のまま type="text" になる(2026-12-31 に確認)。
+    # type で絞ると欄が見つからず何も入力せずに失敗するため、id だけで一致させる。
+    email_xpath = '//input[@id="ap_email_login" or @id="ap_email"]'
     if page.exists(Xpath(email_xpath), visible=False):
         logging.debug("Input email")
         email_input = _find(page, email_xpath)
