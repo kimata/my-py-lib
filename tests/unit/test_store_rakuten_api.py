@@ -92,44 +92,33 @@ class TestSearch:
 
         assert len(results) == 1
 
-    def test_returns_empty_without_access_key(self):
-        """access_key 未設定なら API を呼ばず空リストを返す"""
+    def test_raises_without_access_key(self):
+        """access_key 未設定なら API を呼ばず例外を送出する"""
         config = RakutenApiConfig(application_id="app-id")
 
-        with mock.patch.object(api.requests, "get") as get:
-            results = api.search(config, api.SearchCondition(keyword="TD002G"))
+        with mock.patch.object(api.requests, "get") as get, pytest.raises(ValueError, match="access_key"):
+            api.search(config, api.SearchCondition(keyword="TD002G"))
 
-        assert results == []
         get.assert_not_called()
 
-    def test_http_error_is_logged_and_returns_empty(self, caplog):
-        """HTTP エラー時はエラーメッセージをログに出して空リストを返す"""
+    def test_http_error_is_logged_and_raises(self, caplog):
+        """HTTP エラー時はエラーメッセージをログに出して例外を送出する"""
         config = RakutenApiConfig(application_id="app-id", access_key="bad")
         body = {"errors": {"errorCode": 403, "errorMessage": "Invalid Access Key"}}
 
         with (
             mock.patch.object(api.requests, "get", return_value=_make_response(403, body)),
             caplog.at_level("ERROR"),
+            pytest.raises(requests.HTTPError),
         ):
-            results = api.search(config, api.SearchCondition(keyword="TD002G"))
+            api.search(config, api.SearchCondition(keyword="TD002G"))
 
-        assert results == []
         assert "Invalid Access Key" in caplog.text
         assert "status=403" in caplog.text
 
 
-class TestSearchRaiseOnError:
-    """raise_on_error=True では「該当なし」と「取得失敗」を区別できる"""
-
-    def test_http_error_raises(self):
-        config = RakutenApiConfig(application_id="app-id", access_key="bad")
-        body = {"errors": {"errorCode": 403, "errorMessage": "Invalid Access Key"}}
-
-        with (
-            mock.patch.object(api.requests, "get", return_value=_make_response(403, body)),
-            pytest.raises(requests.HTTPError),
-        ):
-            api.search(config, api.SearchCondition(keyword="TD002G"), raise_on_error=True)
+class TestSearchErrorHandling:
+    """「該当なし」と「取得失敗」の区別"""
 
     def test_connection_error_raises(self):
         config = RakutenApiConfig(application_id="app-id", access_key="key")
@@ -138,19 +127,13 @@ class TestSearchRaiseOnError:
             mock.patch.object(api.requests, "get", side_effect=requests.ConnectionError("down")),
             pytest.raises(requests.ConnectionError),
         ):
-            api.search(config, api.SearchCondition(keyword="TD002G"), raise_on_error=True)
-
-    def test_missing_access_key_raises(self):
-        config = RakutenApiConfig(application_id="app-id")
-
-        with pytest.raises(ValueError, match="access_key"):
-            api.search(config, api.SearchCondition(keyword="TD002G"), raise_on_error=True)
+            api.search(config, api.SearchCondition(keyword="TD002G"))
 
     def test_no_hit_returns_empty(self):
         """API が成功して 0 件なら、例外ではなく空リスト（該当なし）"""
         config = RakutenApiConfig(application_id="app-id", access_key="key")
 
         with mock.patch.object(api.requests, "get", return_value=_make_response(200, {"Items": []})):
-            results = api.search(config, api.SearchCondition(keyword="TD002G"), raise_on_error=True)
+            results = api.search(config, api.SearchCondition(keyword="TD002G"))
 
         assert results == []

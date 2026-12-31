@@ -30,27 +30,22 @@ def _make_response(status_code: int, body: dict[str, Any]) -> requests.Response:
 class TestSearchErrorHandling:
     """「該当なし」と「取得失敗」の区別"""
 
-    def test_api_error_returns_empty_by_default(self):
-        """既定では API エラー時も空リストを返す（従来の挙動）"""
-        with mock.patch.object(api.requests, "get", return_value=_make_response(500, {})):
-            assert api.search(_CONFIG, _CONDITION) == []
-
-    def test_http_error_raises_when_requested(self):
+    def test_http_error_raises(self):
         with (
             mock.patch.object(api.requests, "get", return_value=_make_response(500, {})),
             pytest.raises(requests.HTTPError),
         ):
-            api.search(_CONFIG, _CONDITION, raise_on_error=True)
+            api.search(_CONFIG, _CONDITION)
 
-    def test_connection_error_raises_when_requested(self):
+    def test_connection_error_raises(self):
         with (
             mock.patch.object(api.requests, "get", side_effect=requests.ConnectionError("down")),
             pytest.raises(requests.ConnectionError),
         ):
-            api.search(_CONFIG, _CONDITION, raise_on_error=True)
+            api.search(_CONFIG, _CONDITION)
 
-    def test_no_hit_returns_empty_even_when_requested(self):
+    def test_no_hit_returns_empty(self):
         """API が成功して 0 件なら、例外ではなく空リスト（該当なし）"""
         body = {"totalResultsAvailable": 0, "hits": []}
         with mock.patch.object(api.requests, "get", return_value=_make_response(200, body)):
-            assert api.search(_CONFIG, _CONDITION, raise_on_error=True) == []
+            assert api.search(_CONFIG, _CONDITION) == []

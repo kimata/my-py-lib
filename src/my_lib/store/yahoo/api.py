@@ -182,8 +182,6 @@ def search(
     config: SupportsYahooApiConfig,
     condition: SearchCondition,
     max_items: int | None = None,
-    *,
-    raise_on_error: bool = False,
 ) -> list[YahooItem]:
     """Yahoo!ショッピングで商品を検索する
 
@@ -191,15 +189,13 @@ def search(
         config: API 設定
         condition: 検索条件
         max_items: 取得する最大件数（None の場合は 50 件）
-        raise_on_error: True の場合、API 呼び出しに失敗したら例外を送出する。
-            False（既定）の場合は、それまでに取得できた結果（無ければ空リスト）を返す。
-            空リストを「該当なし」として扱いたい呼び出し元は True を指定すること。
 
     Returns:
-        検索結果のリスト
+        検索結果のリスト。空リストは、検索が成功して該当する商品が無かったことを表す
+        （取得に失敗した場合は例外を送出するので、空リストにはならない）。
 
     Raises:
-        requests.RequestException: raise_on_error=True で API 呼び出しに失敗した場合
+        requests.RequestException: API 呼び出しに失敗した場合
 
     """
     if max_items is None:
@@ -217,13 +213,9 @@ def search(
         remaining = max_items - len(results)
         fetch_count = min(remaining, _MAX_RESULTS_PER_REQUEST)
 
-        try:
-            response = _fetch_page(config, condition, fetch_count, start)
-        except requests.RequestException:
-            logging.exception("[Yahoo] API エラー")
-            if raise_on_error:
-                raise
-            break
+        # NOTE: 取得に失敗した場合は例外をそのまま送出する。途中のページまで取得できていても
+        # 結果を返さない（不完全な一覧を「全件」として扱わせないため）。
+        response = _fetch_page(config, condition, fetch_count, start)
 
         hits = response.get("hits", [])
         if not hits:
