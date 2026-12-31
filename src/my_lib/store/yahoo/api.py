@@ -182,6 +182,8 @@ def search(
     config: SupportsYahooApiConfig,
     condition: SearchCondition,
     max_items: int | None = None,
+    *,
+    raise_on_error: bool = False,
 ) -> list[YahooItem]:
     """Yahoo!ショッピングで商品を検索する
 
@@ -189,9 +191,15 @@ def search(
         config: API 設定
         condition: 検索条件
         max_items: 取得する最大件数（None の場合は 50 件）
+        raise_on_error: True の場合、API 呼び出しに失敗したら例外を送出する。
+            False（既定）の場合は、それまでに取得できた結果（無ければ空リスト）を返す。
+            空リストを「該当なし」として扱いたい呼び出し元は True を指定すること。
 
     Returns:
         検索結果のリスト
+
+    Raises:
+        requests.RequestException: raise_on_error=True で API 呼び出しに失敗した場合
 
     """
     if max_items is None:
@@ -213,6 +221,8 @@ def search(
             response = _fetch_page(config, condition, fetch_count, start)
         except requests.RequestException:
             logging.exception("[Yahoo] API エラー")
+            if raise_on_error:
+                raise
             break
 
         hits = response.get("hits", [])

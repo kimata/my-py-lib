@@ -8,6 +8,7 @@ import json
 from typing import Any
 from unittest import mock
 
+import pytest
 import requests
 
 from my_lib.store.rakuten import api
@@ -115,3 +116,41 @@ class TestSearch:
         assert results == []
         assert "Invalid Access Key" in caplog.text
         assert "status=403" in caplog.text
+
+
+class TestSearchRaiseOnError:
+    """raise_on_error=True では「該当なし」と「取得失敗」を区別できる"""
+
+    def test_http_error_raises(self):
+        config = RakutenApiConfig(application_id="app-id", access_key="bad")
+        body = {"errors": {"errorCode": 403, "errorMessage": "Invalid Access Key"}}
+
+        with (
+            mock.patch.object(api.requests, "get", return_value=_make_response(403, body)),
+            pytest.raises(requests.HTTPError),
+        ):
+            api.search(config, api.SearchCondition(keyword="TD002G"), raise_on_error=True)
+
+    def test_connection_error_raises(self):
+        config = RakutenApiConfig(application_id="app-id", access_key="key")
+
+        with (
+            mock.patch.object(api.requests, "get", side_effect=requests.ConnectionError("down")),
+            pytest.raises(requests.ConnectionError),
+        ):
+            api.search(config, api.SearchCondition(keyword="TD002G"), raise_on_error=True)
+
+    def test_missing_access_key_raises(self):
+        config = RakutenApiConfig(application_id="app-id")
+
+        with pytest.raises(ValueError, match="access_key"):
+            api.search(config, api.SearchCondition(keyword="TD002G"), raise_on_error=True)
+
+    def test_no_hit_returns_empty(self):
+        """API が成功して 0 件なら、例外ではなく空リスト（該当なし）"""
+        config = RakutenApiConfig(application_id="app-id", access_key="key")
+
+        with mock.patch.object(api.requests, "get", return_value=_make_response(200, {"Items": []})):
+            results = api.search(config, api.SearchCondition(keyword="TD002G"), raise_on_error=True)
+
+        assert results == []
