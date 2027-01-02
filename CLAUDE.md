@@ -3,6 +3,7 @@
 このファイルは Claude Code がこのリポジトリで作業する際のガイダンスを提供します。
 
 ## 重要な注意事項
+
 ### 共通運用ルール
 
 - 変更前に意図と影響範囲を説明し、ユーザー確認を取る
@@ -13,7 +14,6 @@
 - Union 型が 3 箇所以上で出現する場合は `TypeAlias` を定義
 - `except Exception` は避け、具体的な例外型を指定する
 - ミラー運用がある場合は primary リポジトリにのみ push する
-
 
 ### プロジェクト設定ファイルの管理
 
@@ -96,6 +96,8 @@ src/my_lib/
 ├── logger.py            # 構造化ロギング（ローテーション、圧縮）
 ├── healthz.py           # ヘルスチェックエンドポイント
 ├── selenium_util.py     # Selenium ヘルパー
+├── page_layout.py       # レイアウトが変わる Web ページの解析の枠組み
+├── weather.py           # 天気予報の取得（Yahoo 天気、tenki.jp、WBGT、日の入り）
 ├── sqlite_util.py       # SQLite ユーティリティ
 ├── rpi.py               # Raspberry Pi GPIO ユーティリティ
 ├── footprint.py         # タイムスタンプベースのマーカー
@@ -112,6 +114,7 @@ tests/
 ├── integration/         # 統合テスト
 └── fixtures/
     ├── config.example.yaml  # テスト用設定例
+    ├── weather/yahoo/   # Yahoo 天気のページの見本（レイアウトごとに 1 つ）
     └── chrome/test/     # Selenium プロファイル
 
 reports/                 # テスト実行時に自動生成（.gitignore 対象）
@@ -176,6 +179,44 @@ path = my_lib.pytest_util.get_path(path_str)
 
 テストでファイル存在確認時は `my_lib.footprint.exists()` または
 `my_lib.pytest_util.get_path()` を使用すること。
+
+### Web ページの解析（page_layout）
+
+配信側の都合でレイアウトが変わるページ（複数のレイアウトが混在して配信されるページを含む）は、
+`my_lib.page_layout` の上に実装する。レイアウトごとの解析を `Layout` として登録しておくと、
+`LayoutParser` がページに合うものを選んで解析し、結果を検査して返す。
+
+```python
+class YahooHourlyLayout(my_lib.page_layout.Layout[WeatherResult]):
+    name = "hourly"
+
+    def detect(self, content):  # このレイアウトの目印があるか
+        return len(content.xpath(self._TABLE_XPATH)) != 0
+
+    def parse(self, content):  # 解析する（ページが合わなければ例外を送出する）
+        table = my_lib.page_layout.select_one(content, self._TABLE_XPATH, "hourly forecast table")
+        ...
+
+
+YAHOO_FORECAST = my_lib.page_layout.LayoutParser(
+    "yahoo-forecast", [YahooTableLayout(), YahooHourlyLayout()], _validate_weather
+)
+
+parsed = YAHOO_FORECAST.parse(content, dump_dir)  # parsed.value が結果、parsed.layout が使われたレイアウト
+```
+
+- 要素の取得には `select` / `select_one` / `number` を使う（見つからない場合に、何が無かったのかが分かる `LayoutParseError` になる）
+- 結果の検査（`validate`）には、ページの作りによらず成り立つ条件（値の範囲、件数など）を書く。目印は残っているが中身が変わった、という場合をここで検出する
+- 目印が見つかったレイアウトから順に試し、見つからなかったレイアウトも最後に試す
+- どのレイアウトでも解析できなければ `UnknownLayoutError` を送出する（レイアウトごとの失敗理由と、ページの概要が載る）。`dump_dir` を渡しておくと、そのページが保存される（ページの種類ごとに最新 20 個）
+
+#### 新しいレイアウトが現れたときの対応手順
+
+1. `UnknownLayoutError` のメッセージと、`dump_dir` に保存されたページから、何が変わったのかを確認する
+2. `Layout` のサブクラスを追加して `LayoutParser` に登録する（レイアウトが混在して配信されている間は両方が必要なので、既存のレイアウトは消さない）
+3. `my_lib.page_layout.reduce()` でページから解析に使う部分だけを残し、`tests/fixtures/` 配下にレイアウト名のファイルとして追加する（見本は公開されるので、設定例の地点など、公開して差し支えないページから作る）
+4. テストを実行する。Yahoo 天気の場合、`tests/unit/test_weather.py` の `TestYahooForecast` が、登録されている全てのレイアウトに見本があることと、見本がその名前のレイアウトで解析できることを確認する
+5. 実際のページで確認する: `uv run python -m my_lib.weather -t yahoo -n 10`（取得を 10 回繰り返し、使われたレイアウトの内訳を表示する）
 
 ## コーディング規約
 
@@ -458,6 +499,12 @@ optional = parse_sub(optional_data) if optional_data else None
 
 - `FontNotFoundError` - フォントファイル未発見
 - `ImageNotFoundError` - 画像ファイル未発見
+
+### ページ解析関連（page_layout.py）
+
+- `LayoutError` - 基底例外
+- `LayoutParseError` - ページが想定したレイアウトではない（`ValueError` でもある）
+- `UnknownLayoutError` - どのレイアウトでも解析できなかった（`attempts`、`summary`、`dump_path` 属性あり）
 
 ## 開発時の注意
 

@@ -3,30 +3,42 @@
 Web ページをスクレイピングして、天気に関する情報を取得します
 
 Usage:
-  weather.py [-c CONFIG] [-t TYPE] [-D]
+  weather.py [-c CONFIG] [-t TYPE] [-n COUNT] [-d DUMP_DIR] [-D]
 
 Options:
   -c CONFIG         : CONFIG を設定ファイルとして読み込んで実行します。
                       [default: tests/fixtures/config.example.yaml]
   -t TYPE           : テストする機能を指定します。(all, yahoo, clothing, wbgt, sunset, tenki) [default: all]
+  -n COUNT          : Yahoo天気の取得を繰り返す回数を指定します。
+                      (レイアウトが混在して配信されていないかを確認できます) [default: 1]
+  -d DUMP_DIR       : Yahoo天気のページを解析できなかった場合に、ページを保存するディレクトリを指定します。
   -D                : デバッグモードで動作します。
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
+import json
 import logging
+import pathlib
 import re
 import ssl
+import tempfile
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 import lxml.html
 
+import my_lib.page_layout
 import my_lib.time
 
 TIMEOUT_SEC: int = 5
+
+# NOTE: 1 日分の天気予報は、3 時間ごとの 8 枠 (0, 3, ..., 21 時) で持つ
+SLOT_HOURS: tuple[int, ...] = tuple(range(0, 24, 3))
 
 
 @dataclass(frozen=True)
@@ -36,6 +48,10 @@ class WeatherInfo:
     text: str
     icon_url: str
 
+    @classmethod
+    def parse(cls, data: dict[str, Any]) -> WeatherInfo:
+        return cls(text=str(data["text"]), icon_url=str(data["icon_url"]))
+
 
 @dataclass(frozen=True)
 class WindInfo:
@@ -43,6 +59,10 @@ class WindInfo:
 
     dir: str
     speed: int
+
+    @classmethod
+    def parse(cls, data: dict[str, Any]) -> WindInfo:
+        return cls(dir=str(data["dir"]), speed=int(data["speed"]))
 
 
 @dataclass(frozen=True)
@@ -56,13 +76,25 @@ class HourlyData:
     precip: float
     wind: WindInfo
 
+    @classmethod
+    def parse(cls, data: dict[str, Any]) -> HourlyData:
+        return cls(
+            hour=int(data["hour"]),
+            weather=WeatherInfo.parse(data["weather"]),
+            temp=float(data["temp"]),
+            humi=float(data["humi"]),
+            precip=float(data["precip"]),
+            wind=WindInfo.parse(data["wind"]),
+        )
+
 
 @dataclass(frozen=True)
 class DayData:
     """日ごとのデータ"""
 
     date: datetime.datetime
-    data: list[HourlyData] = field(default_factory=list)
+    # NOTE: SLOT_HOURS の各時刻に対応する 8 枠。取得できなかった枠は None。
+    data: list[HourlyData | None] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -166,91 +198,391 @@ def parse_wind_yahoo(content: lxml.html.HtmlElement) -> WindInfo:
     return WindInfo(dir=direction, speed=int(speed))
 
 
-def parse_date_yahoo(content: lxml.html.HtmlElement, index: int) -> datetime.datetime:
-    date_text = content.xpath(f'(//h3/span[@class="yjSt"])[{index}]')[0].text_content().strip()
-    match = re.search(r"\d{1,2}月\d{1,2}日", date_text)
+def _parse_date(date_text: str) -> datetime.datetime:
+    """年が書かれていない日付 (例: 1月2日) を、現在に最も近い年の日付として返す"""
+    match = re.search(r"(\d{1,2})月(\d{1,2})日", date_text)
     if match is None:
-        raise ValueError(f"Failed to parse date from: {date_text}")
-    date_text = match.group(0)
+        raise my_lib.page_layout.LayoutParseError(f"Failed to parse date from: {date_text}")
+    month, day = int(match.group(1)), int(match.group(2))
 
-    return datetime.datetime.strptime(date_text, "%m月%d日").replace(year=datetime.datetime.now().year)
+    # NOTE: 今年と決めつけると、年末に翌日 (1 月 1 日) の年を誤る
+    now = my_lib.time.now().replace(tzinfo=None)
+    candidates: list[datetime.datetime] = []
+    for year in (now.year - 1, now.year, now.year + 1):
+        try:
+            candidates.append(datetime.datetime(year, month, day))
+        except ValueError:
+            # NOTE: うるう年ではない年の 2 月 29 日など
+            continue
+    if len(candidates) == 0:
+        raise my_lib.page_layout.LayoutParseError(f"Failed to parse date from: {date_text}")
+
+    return min(candidates, key=lambda date: abs(date - now))
+
+
+def parse_date_yahoo(content: lxml.html.HtmlElement, index: int) -> datetime.datetime:
+    heading = my_lib.page_layout.select_one(
+        content, f'(//h3/span[@class="yjSt"])[{index}]', "date heading of forecast"
+    )
+
+    return _parse_date(my_lib.page_layout.text(heading))
 
 
 def parse_table_yahoo(content: lxml.html.HtmlElement, index: int) -> list[HourlyData]:
-    ROW_LIST = ["hour", "weather", "temp", "humi", "precip", "wind"]
-
-    day_info_by_type: dict[str, list[Any]] = {}
-    table_xpath = f'(//table[@class="yjw_table2"])[{index}]'
-    for row, label in enumerate(ROW_LIST):
-        td_content_list = content.xpath(table_xpath + f"//tr[{row + 1}]/td")
-        td_content_list.pop(0)
-        match row:
-            case 0:
-                day_info_by_type[label] = [
-                    int(c.text_content().replace("時", "").strip()) for c in td_content_list
-                ]
-            case 1:
-                day_info_by_type[label] = [parse_weather_yahoo(c) for c in td_content_list]
-            case 2 | 3 | 4:
-                day_info_by_type[label] = [float(c.text_content().strip()) for c in td_content_list]
-            case 5:
-                day_info_by_type[label] = [parse_wind_yahoo(c) for c in td_content_list]
-            case _:  # pragma: no cover
-                pass
+    table = my_lib.page_layout.select_one(
+        content, f'(//table[@class="yjw_table2"])[{index}]', "forecast table"
+    )
+    # NOTE: 時刻、天気、気温、湿度、降水量、風の順に行が並んでいる。各行の先頭のセルは見出し。
+    hour_row, weather_row, temp_row, humi_row, precip_row, wind_row = (
+        row.xpath("./td")[1:] for row in my_lib.page_layout.select(table, ".//tr", "row of forecast table", 6)
+    )
 
     return [
         HourlyData(
-            hour=day_info_by_type["hour"][i],
-            weather=day_info_by_type["weather"][i],
-            temp=day_info_by_type["temp"][i],
-            humi=day_info_by_type["humi"][i],
-            precip=day_info_by_type["precip"][i],
-            wind=day_info_by_type["wind"][i],
+            hour=int(hour.text_content().replace("時", "").strip()),
+            weather=parse_weather_yahoo(weather),
+            temp=float(temp.text_content().strip()),
+            humi=float(humi.text_content().strip()),
+            precip=float(precip.text_content().strip()),
+            wind=parse_wind_yahoo(wind),
         )
-        for i in range(len(day_info_by_type[ROW_LIST[0]]))
+        for hour, weather, temp, humi, precip, wind in zip(
+            hour_row, weather_row, temp_row, humi_row, precip_row, wind_row, strict=True
+        )
     ]
 
 
 def parse_clothing_yahoo(content: lxml.html.HtmlElement, index: int) -> int:
-    table_xpath = (
-        '(//dl[contains(@class, "indexList_item-clothing")])[{index}]' + "//dd/p[1]/@class"
-    ).format(index=index)
+    class_name = my_lib.page_layout.select_one(
+        content,
+        f'(//dl[contains(@class, "indexList_item-clothing")])[{index}]//dd/p[1]/@class',
+        "clothing index",
+    )
 
-    return int(content.xpath(table_xpath)[0].split("-", 1)[1])
+    return int(class_name.split("-", 1)[1])
 
 
-def get_weather_yahoo(url: str) -> WeatherResult:
+def _to_slots(hourly: Iterable[HourlyData]) -> list[HourlyData | None]:
+    """時間ごとのデータを、SLOT_HOURS の各時刻に対応する 8 枠に並べる (データがない枠は None)"""
+    data_by_hour = {data.hour: data for data in hourly}
+
+    return [data_by_hour.get(hour) for hour in SLOT_HOURS]
+
+
+class YahooTableLayout(my_lib.page_layout.Layout[WeatherResult]):
+    """今日と明日の予報が、それぞれ 3 時間ごとの表で書かれているレイアウト"""
+
+    name = "table-3h"
+
+    def detect(self, content: lxml.html.HtmlElement) -> bool:
+        return len(content.xpath('//table[@class="yjw_table2"]')) != 0
+
+    def parse(self, content: lxml.html.HtmlElement) -> WeatherResult:
+        return WeatherResult(
+            today=DayData(date=parse_date_yahoo(content, 1), data=_to_slots(parse_table_yahoo(content, 1))),
+            tomorrow=DayData(
+                date=parse_date_yahoo(content, 2), data=_to_slots(parse_table_yahoo(content, 2))
+            ),
+        )
+
+
+class YahooHourlyLayout(my_lib.page_layout.Layout[WeatherResult]):
+    """現在の時刻から先の予報が、1 時間ごとの 1 つの表で書かれているレイアウト
+
+    過ぎた時刻の予報は載っていないので、今日の分はその枠が None になる。
+    """
+
+    name = "hourly"
+
+    _TABLE_XPATH = '//table[contains(@class, "pptWeather_hourList")]'
+
+    def detect(self, content: lxml.html.HtmlElement) -> bool:
+        return len(content.xpath(self._TABLE_XPATH)) != 0
+
+    def parse(self, content: lxml.html.HtmlElement) -> WeatherResult:
+        table = my_lib.page_layout.select_one(content, self._TABLE_XPATH, "hourly forecast table")
+
+        def row(xpath: str, what: str) -> list[Any]:
+            return my_lib.page_layout.select(table, f".//tr[{xpath}]/td", what)
+
+        # NOTE: 時刻の行には、日付が変わる位置に「明日」といった区切りのセルが挟まっている。
+        # 区切りのセルは他の行には無いので、時刻のセルだけを数えて他の行と対応付ける。
+        day = 0
+        time_list: list[tuple[int, int]] = []
+        for cell in row('@class="time"', "time row"):
+            label = my_lib.page_layout.text(cell)
+            if label.isdecimal():
+                time_list.append((day, int(label)))
+            else:
+                day += 1
+
+        # NOTE: 今日と明日の分だけを使う
+        hourly_by_day: tuple[list[HourlyData], list[HourlyData]] = ([], [])
+        for (day, hour), weather, temp, humi, precip, wind in zip(
+            time_list,
+            row('@class="icon"', "weather row"),
+            row('@class="temperature"', "temperature row"),
+            row('@class="humidity"', "humidity row"),
+            # NOTE: 降水の行は確率 (%) と量 (mm) の 2 つがあるので、単位で見分ける
+            row('@class="precipitation" and td[contains(., "mm")]', "precipitation row"),
+            row('@class="wind"', "wind row"),
+            strict=True,
+        ):
+            if day >= len(hourly_by_day):
+                continue
+
+            icon = my_lib.page_layout.select_one(weather, "img", "weather icon")
+            hourly_by_day[day].append(
+                HourlyData(
+                    hour=hour,
+                    weather=WeatherInfo(
+                        text=icon.get("alt", ""), icon_url=icon.get("src", "").replace("_g.", ".")
+                    ),
+                    temp=my_lib.page_layout.number(my_lib.page_layout.text(temp), "temperature"),
+                    humi=my_lib.page_layout.number(my_lib.page_layout.text(humi), "humidity"),
+                    precip=my_lib.page_layout.number(my_lib.page_layout.text(precip), "precipitation"),
+                    wind=WindInfo(
+                        dir=my_lib.page_layout.text(
+                            my_lib.page_layout.select_one(
+                                wind, './/span[contains(@class, "direction")]', "wind direction"
+                            )
+                        ),
+                        speed=int(my_lib.page_layout.number(my_lib.page_layout.text(wind), "wind speed")),
+                    ),
+                )
+            )
+
+        return WeatherResult(
+            today=DayData(
+                date=self._parse_day_title(content, "today"),
+                data=_to_slots(self._with_3h_precip(hourly_by_day[0])),
+            ),
+            tomorrow=DayData(
+                date=self._parse_day_title(content, "tomorrow"),
+                data=_to_slots(self._with_3h_precip(hourly_by_day[1])),
+            ),
+        )
+
+    @staticmethod
+    def _with_3h_precip(hourly: list[HourlyData]) -> list[HourlyData]:
+        """降水量を、その時刻から 3 時間の合計に置き換える"""
+        # NOTE: このレイアウトの降水量は 1 時間ごとの量。3 時間ごとの表のレイアウトでは
+        # その時刻から 3 時間の量なので、それに合わせる。
+        # どちらも表示の時点で丸められている (1mm 未満は 0.1mm 単位、1mm 以上は 1mm 単位) ので、
+        # 合計しても 3 時間ごとの表の値とは完全には一致しない。(弱い雨で 0.3mm 程度まで、
+        # 1 時間に 1mm 以上の雨で 1〜2mm 程度の差が出る)
+        precip_by_hour = {data.hour: data.precip for data in hourly}
+
+        return [
+            dataclasses.replace(
+                data,
+                precip=round(sum(precip_by_hour.get(data.hour + offset, 0.0) for offset in range(3)), 1),
+            )
+            for data in hourly
+        ]
+
+    @staticmethod
+    def _parse_day_title(content: lxml.html.HtmlElement, day: str) -> datetime.datetime:
+        title = my_lib.page_layout.select_one(
+            content, f'//div[@class="{day}_weather"]/div[@class="title"]', f"date of {day}"
+        )
+
+        return _parse_date(my_lib.page_layout.text(title))
+
+
+def _validate_weather(result: WeatherResult) -> None:
+    """天気予報の解析結果に、ありえない値が入っていないかを検査する"""
+    if result.tomorrow.date - result.today.date != datetime.timedelta(days=1):
+        raise my_lib.page_layout.LayoutParseError(
+            f"Dates are not consecutive: {result.today.date:%Y-%m-%d}, {result.tomorrow.date:%Y-%m-%d}"
+        )
+
+    count = 0
+    for day in (result.today, result.tomorrow):
+        if len(day.data) != len(SLOT_HOURS):
+            raise my_lib.page_layout.LayoutParseError(f"Invalid number of slots: {len(day.data)}")
+
+        for hour, data in zip(SLOT_HOURS, day.data, strict=True):
+            if data is None:
+                continue
+            if not (
+                data.hour == hour
+                and data.weather.text != ""
+                and data.weather.icon_url != ""
+                and -60 <= data.temp <= 60
+                and 0 <= data.humi <= 100
+                and 0 <= data.precip <= 1000
+                and data.wind.dir != ""
+                and 0 <= data.wind.speed <= 150
+            ):
+                raise my_lib.page_layout.LayoutParseError(f"Invalid forecast at {hour}h: {data}")
+            count += 1
+
+    if count == 0:
+        raise my_lib.page_layout.LayoutParseError("No forecast found")
+
+
+# NOTE: Yahoo天気の天気予報。レイアウトが増えた場合は、解析処理を書いてここに加える。
+YAHOO_FORECAST: my_lib.page_layout.LayoutParser[WeatherResult] = my_lib.page_layout.LayoutParser(
+    "yahoo-forecast", [YahooTableLayout(), YahooHourlyLayout()], _validate_weather
+)
+
+
+class YahooClothingLayout(my_lib.page_layout.Layout[ClothingResult]):
+    """指数情報が、今日と明日を切り替えるタブで書かれているレイアウト"""
+
+    name = "index-tab"
+
+    def detect(self, content: lxml.html.HtmlElement) -> bool:
+        return len(content.xpath('//dl[contains(@class, "indexList_item-clothing")]')) != 0
+
+    def parse(self, content: lxml.html.HtmlElement) -> ClothingResult:
+        # NOTE: タブの見出しに、今日と明日の日付が書かれている
+        today, tomorrow = (
+            _parse_date(my_lib.page_layout.text(tab))
+            for tab in my_lib.page_layout.select(
+                content,
+                '//div[contains(@class, "indexList")]/ul[contains(@class, "tabView_navi")]//a',
+                "date tab of index",
+                2,
+            )
+        )
+
+        return ClothingResult(
+            today=ClothingData(date=today, data=parse_clothing_yahoo(content, 1)),
+            tomorrow=ClothingData(date=tomorrow, data=parse_clothing_yahoo(content, 2)),
+        )
+
+
+def _validate_clothing(result: ClothingResult) -> None:
+    """服装指数の解析結果に、ありえない値が入っていないかを検査する"""
+    for clothing in (result.today, result.tomorrow):
+        if not 0 <= clothing.data <= 100:
+            raise my_lib.page_layout.LayoutParseError(f"Invalid clothing index: {clothing.data}")
+
+
+# NOTE: Yahoo天気の服装指数。レイアウトが増えた場合は、解析処理を書いてここに加える。
+YAHOO_CLOTHING: my_lib.page_layout.LayoutParser[ClothingResult] = my_lib.page_layout.LayoutParser(
+    "yahoo-clothing", [YahooClothingLayout()], _validate_clothing
+)
+
+
+def _load_history(history_path: pathlib.Path) -> dict[str, dict[str, dict[int, HourlyData]]]:
+    """覚えておいた予報を読み込む (地点 → 日付 → 時 → 予報)。読めない場合は空として扱う"""
+    if not history_path.exists():
+        return {}
+
+    try:
+        return {
+            key: {
+                date: {int(hour): HourlyData.parse(data) for hour, data in data_by_hour.items()}
+                for date, data_by_hour in data_by_date.items()
+            }
+            for key, data_by_date in json.loads(history_path.read_text(encoding="utf-8")).items()
+        }
+    except (OSError, LookupError, ValueError, AttributeError, TypeError):
+        logging.warning("Failed to load forecast history (%s), ignored", history_path, exc_info=True)
+        return {}
+
+
+def _store_history(history_path: pathlib.Path, history: dict[str, dict[str, dict[int, HourlyData]]]) -> None:
+    """予報をファイルに覚えておく。書けない場合は警告だけを記録する"""
+    try:
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        # NOTE: 書きかけのファイルを読まれないよう、別名で書いてから置き換える
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=history_path.parent, prefix=f"{history_path.name}.", delete=False
+        ) as f:
+            json.dump(
+                {
+                    key: {
+                        date: {str(hour): dataclasses.asdict(data) for hour, data in data_by_hour.items()}
+                        for date, data_by_hour in data_by_date.items()
+                    }
+                    for key, data_by_date in history.items()
+                },
+                f,
+                ensure_ascii=False,
+            )
+        pathlib.Path(f.name).replace(history_path)
+    except OSError:
+        logging.warning("Failed to store forecast history (%s)", history_path, exc_info=True)
+
+
+def complete_weather_with_history(
+    result: WeatherResult, history_path: pathlib.Path, key: str
+) -> WeatherResult:
+    """取得できなかった枠を、以前に取得した予報で補う
+
+    過ぎた時刻の予報が載っていないレイアウトがあるので、取得できた予報を history_path に
+    覚えておき、載っていなかった枠にはそれを使う。(覚えていない枠は None のまま)
+
+    Args:
+        result: 今回取得した天気情報
+        history_path: 予報を覚えておくファイル
+        key: 予報の地点を区別する名前 (1 つのファイルに、複数の地点の予報を覚えておける)
+
+    Returns:
+        補った後の天気情報
+    """
+    history = _load_history(history_path)
+    data_by_date = history.get(key, {})
+
+    day_list: list[DayData] = []
+    # NOTE: 昨日以前の分は使うことがないので、今日と明日の分だけを残す
+    new_data_by_date: dict[str, dict[int, HourlyData]] = {}
+    for day in (result.today, result.tomorrow):
+        date = day.date.strftime("%Y-%m-%d")
+        data_by_hour = data_by_date.get(date, {}) | {data.hour: data for data in day.data if data is not None}
+
+        new_data_by_date[date] = data_by_hour
+        day_list.append(dataclasses.replace(day, data=[data_by_hour.get(hour) for hour in SLOT_HOURS]))
+
+    if new_data_by_date != data_by_date:
+        _store_history(history_path, history | {key: new_data_by_date})
+
+    return WeatherResult(today=day_list[0], tomorrow=day_list[1])
+
+
+def get_weather_yahoo(
+    url: str, history_path: pathlib.Path | None = None, dump_dir: pathlib.Path | None = None
+) -> WeatherResult:
     """Yahoo天気から天気情報を取得する
 
     Args:
         url: Yahoo天気のURL
+        history_path: 取得した予報を覚えておくファイル。指定すると、ページに載っていなかった枠
+            (過ぎた時刻の予報が載らないレイアウトでの、今日の過ぎた時刻) を以前の予報で補う
+        dump_dir: ページを解析できなかった場合に、そのページを保存するディレクトリ
 
     Returns:
-        天気情報
+        天気情報 (取得できなかった枠は None)
+
+    Raises:
+        my_lib.page_layout.UnknownLayoutError: ページを解析できなかった
     """
-    content = fetch_page(url)
+    result = YAHOO_FORECAST.parse(fetch_page(url), dump_dir).value
 
-    return WeatherResult(
-        today=DayData(date=parse_date_yahoo(content, 1), data=parse_table_yahoo(content, 1)),
-        tomorrow=DayData(date=parse_date_yahoo(content, 2), data=parse_table_yahoo(content, 2)),
-    )
+    if history_path is not None:
+        result = complete_weather_with_history(result, history_path, url)
+
+    return result
 
 
-def get_clothing_yahoo(url: str) -> ClothingResult:
+def get_clothing_yahoo(url: str, dump_dir: pathlib.Path | None = None) -> ClothingResult:
     """Yahoo天気から服装指数を取得する
 
     Args:
         url: Yahoo天気のURL
+        dump_dir: ページを解析できなかった場合に、そのページを保存するディレクトリ
 
     Returns:
         服装指数情報
-    """
-    content = fetch_page(url)
 
-    return ClothingResult(
-        today=ClothingData(date=parse_date_yahoo(content, 1), data=parse_clothing_yahoo(content, 1)),
-        tomorrow=ClothingData(date=parse_date_yahoo(content, 1), data=parse_clothing_yahoo(content, 2)),
-    )
+    Raises:
+        my_lib.page_layout.UnknownLayoutError: ページを解析できなかった
+    """
+    return YAHOO_CLOTHING.parse(fetch_page(url), dump_dir).value
 
 
 def parse_wbgt_current(content: lxml.html.HtmlElement) -> float | None:
@@ -499,6 +831,8 @@ if __name__ == "__main__":
 
     config_file = args["-c"]
     test_type = args["-t"]
+    fetch_count = int(args["-n"])
+    dump_dir = pathlib.Path(args["-d"]) if args["-d"] is not None else None
     debug_mode = args["-D"]
 
     my_lib.logger.init("test", level=logging.DEBUG if debug_mode else logging.INFO)
@@ -510,27 +844,32 @@ if __name__ == "__main__":
         logging.info("=" * 60)
         logging.info("Testing: get_weather_yahoo")
         logging.info("=" * 60)
-        try:
-            yahoo_url = config["weather"]["data"]["yahoo"]["url"]
-            result = get_weather_yahoo(yahoo_url)
+        yahoo_url = config["weather"]["data"]["yahoo"]["url"]
+        layout_count: dict[str, int] = {}
+        for _ in range(fetch_count):
+            try:
+                parsed = YAHOO_FORECAST.parse(fetch_page(yahoo_url), dump_dir)
+            except Exception:
+                logging.exception("Failed to get Yahoo weather")
+                layout_count["(failed)"] = layout_count.get("(failed)", 0) + 1
+                continue
+            layout_count[parsed.layout] = layout_count.get(parsed.layout, 0) + 1
+
+            result = parsed.value
+            logging.info("Layout: %s", parsed.layout)
             logging.info("Today's date: %s", result.today.date)
             logging.info("Tomorrow's date: %s", result.tomorrow.date)
-            logging.info("Today's hourly data count: %d", len(result.today.data))
-            if result.today.data:
-                first = result.today.data[0]
+            for label, day in (("Today", result.today), ("Tomorrow", result.tomorrow)):
                 logging.info(
-                    "  Sample (first): hour=%d, weather=%s, temp=%.1f, humi=%.1f, precip=%.1f, wind=%s %dm/s",
-                    first.hour,
-                    first.weather.text,
-                    first.temp,
-                    first.humi,
-                    first.precip,
-                    first.wind.dir,
-                    first.wind.speed,
+                    "%s's slots: %s",
+                    label,
+                    ", ".join(
+                        f"{hour}h={'-' if data is None else f'{data.weather.text} {data.temp:.0f}C'}"
+                        for hour, data in zip(SLOT_HOURS, day.data, strict=True)
+                    ),
                 )
-            logging.info("Result:\n%s", my_lib.pretty.format(result))
-        except Exception:
-            logging.exception("Failed to get Yahoo weather")
+            logging.debug("Result:\n%s", my_lib.pretty.format(result))
+        logging.info("Layout count: %s", layout_count)
 
     def test_yahoo_clothing() -> None:
         """Yahoo天気から服装指数を取得するテスト"""

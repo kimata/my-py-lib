@@ -47,6 +47,7 @@ my-py-libは、ハードウェア統合、データ処理、通知システム�
 - Selenium WebDriverユーティリティ
 - CAPTCHA処理機能
 - Chromeプロファイル管理
+- レイアウトの変更に追従できるページ解析の枠組み（`page_layout`）と、その上に実装した天気予報の取得（`weather`）
 
 ## インストール
 
