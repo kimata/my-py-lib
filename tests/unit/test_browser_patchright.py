@@ -29,6 +29,19 @@ def reset_playwright_holder():
     holder.refcount = 0
 
 
+@pytest.fixture
+def pw_page():
+    """実際のブラウザで開いた空のページ"""
+    from patchright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, channel="chrome", args=["--no-sandbox"])
+        try:
+            yield browser.new_page()
+        finally:
+            browser.close()
+
+
 def _patch_sync_playwright(mock_playwright: unittest.mock.MagicMock):
     return unittest.mock.patch(
         "patchright.sync_api.sync_playwright",
@@ -213,17 +226,6 @@ class TestElementHandleFind:
     走査（ラクマ 20 件）に 535 秒かかっていた。ElementHandle なら数秒で済む。
     """
 
-    @pytest.fixture
-    def pw_page(self):
-        from patchright.sync_api import sync_playwright
-
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True, channel="chrome", args=["--no-sandbox"])
-            try:
-                yield browser.new_page()
-            finally:
-                browser.close()
-
     def test_find_all_parses_many_items_quickly(self, pw_page):
         from my_lib.browser import Xpath
         from my_lib.browser.backends.patchright.page import PatchrightPage
@@ -362,17 +364,6 @@ class TestElementHandleLifecycle:
     40 分 → 120 分に劣化した実障害）。Python 側の接続オブジェクト数で解放を検証する。
     """
 
-    @pytest.fixture
-    def pw_page(self):
-        from patchright.sync_api import sync_playwright
-
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True, channel="chrome", args=["--no-sandbox"])
-            try:
-                yield browser.new_page()
-            finally:
-                browser.close()
-
     @staticmethod
     def _object_count(pw_page) -> int:
         # NOTE: Playwright Python はサーバー側オブジェクトを接続単位の辞書で保持する。
@@ -443,3 +434,39 @@ class TestElementHandleLifecycle:
         assert len(kept) == 20
         PatchrightPage(pw_page).refresh()
         assert self._object_count(pw_page) <= baseline + 2
+
+
+class TestEvaluateWorld:
+    """evaluate を実行する世界（隔離された世界／ページ自身の世界）のテスト
+
+    Patchright は既定で、ページ自身のスクリプトから隔離された世界でスクリプトを実行する。
+    ページが定義した変数や関数を使うには、main_world=True を指定する必要がある。
+    """
+
+    _CONTENT = '<html><body><p id="text">hello</p><script>window.pageValue = 42;</script></body></html>'
+
+    def test_default_cannot_see_page_variable(self, pw_page):
+        from my_lib.browser.backends.patchright.page import PatchrightPage
+
+        pw_page.set_content(self._CONTENT)
+        page = PatchrightPage(pw_page)
+
+        assert page.evaluate("() => typeof window.pageValue") == "undefined"
+        # NOTE: DOM には、隔離された世界からも届く
+        assert page.evaluate("() => document.getElementById('text').textContent") == "hello"
+
+    def test_main_world_can_see_page_variable(self, pw_page):
+        from my_lib.browser.backends.patchright.page import PatchrightPage
+
+        pw_page.set_content(self._CONTENT)
+        page = PatchrightPage(pw_page)
+
+        assert page.evaluate("() => window.pageValue", main_world=True) == 42
+
+    def test_main_world_passes_arguments(self, pw_page):
+        from my_lib.browser.backends.patchright.page import PatchrightPage
+
+        pw_page.set_content(self._CONTENT)
+        page = PatchrightPage(pw_page)
+
+        assert page.evaluate("([a, b]) => window.pageValue + a + b", 1, 2, main_world=True) == 45

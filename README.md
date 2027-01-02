@@ -312,6 +312,7 @@ my-py-lib/
 ### Browser
 
 - `my_lib.browser.BrowserManager`（`page()` / `tab()` スコープ内でのみ Page を提供。with を抜けるとタブごと閉じ、タブに紐づくリソースを解放）
+- `my_lib.browser.Page.evaluate`（ページで JS を実行。既定はページ自身のスクリプトから隔離された世界で実行し、`main_world=True` でページと同じ世界で実行する。ページが定義した変数や関数を使う場合に指定する）
 - `my_lib.browser_manager.BrowserManager`（旧 Selenium 用）
 - `my_lib.selenium_util.create_driver`
 - `my_lib.selenium_util.quit_driver_gracefully`

@@ -92,7 +92,9 @@ class _SeleniumScope:
         except selenium.common.exceptions.TimeoutException as e:
             raise WaitTimeoutError(str(e)) from e
 
-    def evaluate(self, script: str, *args: object) -> Any:
+    def evaluate(self, script: str, *args: object, main_world: bool = False) -> Any:
+        # NOTE: Selenium は常にページ自身のスクリプトと同じ世界で実行するので、main_world は効かない。
+        _ = main_world
         return self._driver.execute_script(script, *args)
 
     def screenshot(self, spec: ScreenshotSpec | None = None) -> bytes:

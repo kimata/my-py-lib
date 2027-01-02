@@ -181,8 +181,9 @@ class PatchrightPage:
         except Exception as e:
             raise WaitTimeoutError(str(e)) from e
 
-    def evaluate(self, script: str, *args: object) -> Any:
-        return self._page.evaluate(script, list(args) if args else None)
+    def evaluate(self, script: str, *args: object, main_world: bool = False) -> Any:
+        # NOTE: Patchright は既定で、ページ自身のスクリプトから隔離された世界で実行する。
+        return self._page.evaluate(script, list(args) if args else None, isolated_context=not main_world)
 
     def screenshot(self, spec: ScreenshotSpec | None = None) -> bytes:
         full = bool(spec and spec.full_page)
