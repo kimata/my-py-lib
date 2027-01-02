@@ -1079,3 +1079,249 @@ class TestHourlyDataParse:
         """項目が足りない"""
         with pytest.raises(KeyError):
             my_lib.weather.HourlyData.parse({"hour": 9})
+
+
+# NOTE: 気象庁の警報・注意報のデータの見本。東京都の 2027 年 1 月 2 日 13 時台の内容から、
+# 4 つの市区町村だけを残したもの (値は変えていない)。
+JMA_FIXTURE_DIR = FIXTURE_DIR.parent / "jma"
+JMA_OFFICE_CODE = "130000"
+JMA_AREA_CODE = "1340100"  # 八丈町
+
+
+def load_jma_fixture(name: str):
+    return json.loads((JMA_FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def jma_report(area_code: str, *kinds: tuple[str, str]) -> dict:
+    """1 つの市区町村に、(コード, 状態) の警報・注意報が出ている電文を作る"""
+    return {
+        "warning": {
+            "class20Items": [
+                {
+                    "areaCode": area_code,
+                    "kinds": [{"code": code, "status": status} for code, status in kinds]
+                    or [{"status": "発表警報・注意報はなし"}],
+                }
+            ]
+        }
+    }
+
+
+def warning_names(warnings: list[my_lib.weather.WarningData]) -> list[str]:
+    return [data.name for data in warnings]
+
+
+class TestParseOfficeCodeJma:
+    """parse_office_code_jma 関数のテスト"""
+
+    @pytest.mark.parametrize("area_code", ["1310100", "1320100", "1340100", "1342100"])
+    def test_resolves_office_code(self, area_code):
+        """市区町村のコードから、府県予報区のコードを求める"""
+        assert my_lib.weather.parse_office_code_jma(load_jma_fixture("area"), area_code) == JMA_OFFICE_CODE
+
+    def test_raises_for_unknown_area(self):
+        """区域の一覧に無いコードは、コードを添えたエラーにする"""
+        with pytest.raises(ValueError, match="9999999"):
+            my_lib.weather.parse_office_code_jma(load_jma_fixture("area"), "9999999")
+
+
+class TestParseWarningJma:
+    """parse_warning_jma 関数のテスト"""
+
+    @pytest.mark.parametrize(
+        ("area_code", "expected"),
+        [
+            # NOTE: 見本での状態を (コード: 状態) で示す
+            ("1310100", ["強風注意報", "乾燥注意報"]),  # 千代田区 (15: 発表, 21: 発表)
+            ("1320100", ["乾燥注意報"]),  # 八王子市 (12: 解除, 21: 発表)
+            (
+                "1340100",
+                ["強風注意報", "波浪注意報"],
+            ),  # 八丈町 (10: 解除, 15: 継続, 16: 警報から注意報, 29: 解除)
+            ("1342100", ["波浪注意報"]),  # 小笠原村 (16: 警報から注意報)
+        ],
+    )
+    def test_real_sample(self, area_code, expected):
+        """実際のデータから、その市区町村に発表中のものだけを取り出す"""
+        warnings = my_lib.weather.parse_warning_jma(load_jma_fixture("warning"), area_code)
+
+        assert warning_names(warnings) == expected
+        assert all(data.level == my_lib.weather.WarningLevel.ADVISORY for data in warnings)
+
+    def test_no_warning(self):
+        """何も発表されていなければ空"""
+        assert my_lib.weather.parse_warning_jma([jma_report(JMA_AREA_CODE)], JMA_AREA_CODE) == []
+
+    def test_no_report(self):
+        """電文が 1 つも無ければ空"""
+        assert my_lib.weather.parse_warning_jma([], JMA_AREA_CODE) == []
+
+    def test_cleared_is_excluded(self):
+        """解除されたものは含めない"""
+        report = jma_report(JMA_AREA_CODE, ("03", "解除"), ("14", "継続"))
+
+        assert warning_names(my_lib.weather.parse_warning_jma([report], JMA_AREA_CODE)) == ["雷注意報"]
+
+    def test_sorted_by_level(self):
+        """複数の電文にまたがっていても、段階の高い順 (同じ段階では種類の定義順) に並べる"""
+        report_list = [
+            jma_report(JMA_AREA_CODE, ("14", "発表")),
+            jma_report(JMA_AREA_CODE, ("05", "発表")),
+            jma_report(JMA_AREA_CODE, ("03", "継続")),
+            jma_report(JMA_AREA_CODE, ("49", "発表")),
+            jma_report(JMA_AREA_CODE, ("33", "発表")),
+        ]
+
+        warnings = my_lib.weather.parse_warning_jma(report_list, JMA_AREA_CODE)
+
+        assert warning_names(warnings) == [
+            "大雨特別警報",
+            "土砂災害危険警報",
+            "大雨警報",
+            "暴風警報",
+            "雷注意報",
+        ]
+        assert [data.level.value for data in warnings] == [5, 4, 3, 3, 2]
+        assert warnings[1] == my_lib.weather.WarningData(
+            kind=my_lib.weather.WarningKind.LANDSLIDE,
+            level=my_lib.weather.WarningLevel.DANGER,
+            name="土砂災害危険警報",
+        )
+
+    def test_other_area_is_ignored(self):
+        """ほかの市区町村に出ているものは含めない"""
+        report_list = [jma_report("1310100", ("03", "発表")), jma_report(JMA_AREA_CODE, ("14", "発表"))]
+
+        assert warning_names(my_lib.weather.parse_warning_jma(report_list, JMA_AREA_CODE)) == ["雷注意報"]
+
+    def test_unknown_code_raises(self):
+        """対応を知らないコードが出ていたら、黙って捨てずにエラーにする"""
+        with pytest.raises(ValueError, match="99"):
+            my_lib.weather.parse_warning_jma([jma_report(JMA_AREA_CODE, ("99", "発表"))], JMA_AREA_CODE)
+
+    def test_unknown_code_in_other_area_is_ignored(self):
+        """対応を知らないコードでも、ほかの市区町村のものなら影響しない"""
+        report_list = [jma_report("1310100", ("99", "発表")), jma_report(JMA_AREA_CODE, ("14", "発表"))]
+
+        assert warning_names(my_lib.weather.parse_warning_jma(report_list, JMA_AREA_CODE)) == ["雷注意報"]
+
+    def test_code_table(self):
+        """コードの対応表は、名前が重複せず、名前の末尾が段階と合っていること"""
+        suffix = {
+            my_lib.weather.WarningLevel.ADVISORY: "注意報",
+            my_lib.weather.WarningLevel.WARNING: "警報",
+            my_lib.weather.WarningLevel.DANGER: "危険警報",
+            my_lib.weather.WarningLevel.EMERGENCY: "特別警報",
+        }
+        table = my_lib.weather._JMA_WARNING_CODE
+
+        assert len({data.name for data in table.values()}) == len(table)
+        for data in table.values():
+            assert data.name.endswith(suffix[data.level])
+            # NOTE: 「警報」で終わる名前は、危険警報・特別警報とも末尾が一致するので、
+            # 長い方でないことも確かめる
+            assert not any(
+                data.name.endswith(longer)
+                for longer in suffix.values()
+                if len(longer) > len(suffix[data.level])
+            )
+        assert {data.kind for data in table.values()} == set(my_lib.weather.WarningKind)
+
+
+class TestGetWarningJma:
+    """get_warning_jma 関数のテスト"""
+
+    @pytest.fixture
+    def fetch_log(self, monkeypatch):
+        """気象庁への取得を見本に差し替え、取得した URL を記録する"""
+        log: list[str] = []
+
+        def fetch_json(url: str):
+            log.append(url)
+            return load_jma_fixture("area" if url == my_lib.weather.JMA_AREA_URL else "warning")
+
+        monkeypatch.setattr(my_lib.weather, "_fetch_json", fetch_json)
+
+        return log
+
+    def test_fetches_office_file(self, fetch_log):
+        """区域の一覧で府県予報区を調べてから、その府県予報区のデータを取得する"""
+        result = my_lib.weather.get_warning_jma(JMA_AREA_CODE)
+
+        assert fetch_log == [
+            my_lib.weather.JMA_AREA_URL,
+            "https://www.jma.go.jp/bosai/warning/data/r8/130000.json",
+        ]
+        assert result.area_code == JMA_AREA_CODE
+        assert warning_names(result.warnings) == ["強風注意報", "波浪注意報"]
+
+    def test_office_code_is_cached(self, fetch_log, tmp_path):
+        """府県予報区のコードを覚えておき、2 回目からは区域の一覧を取得しない"""
+        cache_path = tmp_path / "cache" / "office_code.json"
+
+        first = my_lib.weather.get_warning_jma(JMA_AREA_CODE, cache_path)
+        second = my_lib.weather.get_warning_jma(JMA_AREA_CODE, cache_path)
+
+        assert fetch_log.count(my_lib.weather.JMA_AREA_URL) == 1
+        assert len(fetch_log) == 3
+        assert first == second
+        assert json.loads(cache_path.read_text(encoding="utf-8")) == {JMA_AREA_CODE: JMA_OFFICE_CODE}
+
+    def test_cache_keeps_other_area(self, fetch_log, tmp_path):
+        """ほかの市区町村の分を消さずに覚える"""
+        cache_path = tmp_path / "office_code.json"
+
+        my_lib.weather.get_warning_jma("1310100", cache_path)
+        my_lib.weather.get_warning_jma(JMA_AREA_CODE, cache_path)
+
+        assert json.loads(cache_path.read_text(encoding="utf-8")) == {
+            "1310100": JMA_OFFICE_CODE,
+            JMA_AREA_CODE: JMA_OFFICE_CODE,
+        }
+
+    @pytest.mark.parametrize("content", ["{broken", "[]", '{"1340100": 130000}'])
+    def test_broken_cache_is_ignored(self, fetch_log, tmp_path, content):
+        """覚えたファイルが壊れていたら、区域の一覧を取得し直して書き直す"""
+        cache_path = tmp_path / "office_code.json"
+        cache_path.write_text(content, encoding="utf-8")
+
+        result = my_lib.weather.get_warning_jma(JMA_AREA_CODE, cache_path)
+
+        assert fetch_log[0] == my_lib.weather.JMA_AREA_URL
+        assert warning_names(result.warnings) == ["強風注意報", "波浪注意報"]
+        assert json.loads(cache_path.read_text(encoding="utf-8")) == {JMA_AREA_CODE: JMA_OFFICE_CODE}
+
+    def test_unwritable_cache_does_not_fail(self, fetch_log, tmp_path):
+        """覚えるファイルを書けなくても、取得は成功する"""
+        blocker = tmp_path / "file"
+        blocker.write_text("", encoding="utf-8")
+
+        result = my_lib.weather.get_warning_jma(JMA_AREA_CODE, blocker / "office_code.json")
+
+        assert warning_names(result.warnings) == ["強風注意報", "波浪注意報"]
+
+    def test_unknown_area_raises(self, fetch_log, tmp_path):
+        """区域の一覧に無いコードはエラーにし、覚えない"""
+        cache_path = tmp_path / "office_code.json"
+
+        with pytest.raises(ValueError, match="9999999"):
+            my_lib.weather.get_warning_jma("9999999", cache_path)
+
+        assert not cache_path.exists()
+        assert fetch_log == [my_lib.weather.JMA_AREA_URL]
+
+
+class TestFetchJson:
+    """_fetch_json 関数のテスト"""
+
+    def test_fetches_json(self):
+        """取得した内容を JSON として読む"""
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value = '{"name": "八丈町"}'.encode()
+
+        with unittest.mock.patch("urllib.request.urlopen", return_value=response) as mock_urlopen:
+            result = my_lib.weather._fetch_json("https://example.com/data.json")
+
+        assert result == {"name": "八丈町"}
+        assert mock_urlopen.call_args.args == ("https://example.com/data.json",)
+        assert mock_urlopen.call_args.kwargs == {"timeout": my_lib.weather.TIMEOUT_SEC}

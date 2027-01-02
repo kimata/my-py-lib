@@ -1,0 +1,83 @@
+{
+    "offices": {
+        "130000": {
+            "name": "東京都",
+            "enName": "Tokyo",
+            "officeName": "気象庁",
+            "parent": "010300",
+            "children": ["130010", "130030", "130040"]
+        }
+    },
+    "class10s": {
+        "130010": {
+            "name": "東京地方",
+            "enName": "Tokyo Region",
+            "parent": "130000",
+            "children": ["130011", "130015"]
+        },
+        "130030": {
+            "name": "伊豆諸島南部",
+            "enName": "Southern Izu Islands",
+            "parent": "130000",
+            "children": ["130031"]
+        },
+        "130040": {
+            "name": "小笠原諸島",
+            "enName": "Ogasawara Islands",
+            "parent": "130000",
+            "children": ["130040"]
+        }
+    },
+    "class15s": {
+        "130011": {
+            "name": "２３区西部",
+            "enName": "Western Region of 23 wards",
+            "parent": "130010",
+            "children": ["1310100"]
+        },
+        "130015": {
+            "name": "多摩南部",
+            "enName": "Southern Tama",
+            "parent": "130010",
+            "children": ["1320100"]
+        },
+        "130031": {
+            "name": "八丈島",
+            "enName": "Hachijojima Island",
+            "parent": "130030",
+            "children": ["1340100"]
+        },
+        "130040": {
+            "name": "小笠原諸島",
+            "enName": "Ogasawara Islands",
+            "parent": "130040",
+            "children": ["1342100"]
+        }
+    },
+    "class20s": {
+        "1310100": {
+            "name": "千代田区",
+            "enName": "Chiyoda City",
+            "kana": "ちよだく",
+            "parent": "130011"
+        },
+        "1320100": {
+            "name": "八王子市",
+            "enName": "Hachioji City",
+            "kana": "はちおうじし",
+            "parent": "130015"
+        },
+        "1340100": {
+            "name": "八丈町",
+            "enName": "Hachijo Town",
+            "kana": "はちじょうまち",
+            "parent": "130031"
+        },
+        "1342100": {
+            "name": "小笠原村",
+            "enName": "Ogasawara Village",
+            "kana": "おがさわらむら",
+            "parent": "130040"
+        }
+    }
+}

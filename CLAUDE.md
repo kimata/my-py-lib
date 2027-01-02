@@ -97,7 +97,7 @@ src/my_lib/
 ├── healthz.py           # ヘルスチェックエンドポイント
 ├── selenium_util.py     # Selenium ヘルパー
 ├── page_layout.py       # レイアウトが変わる Web ページの解析の枠組み
-├── weather.py           # 天気予報の取得（Yahoo 天気、tenki.jp、WBGT、日の入り）
+├── weather.py           # 天気予報の取得（Yahoo 天気、tenki.jp、WBGT、日の入り）、気象庁の警報・注意報の取得
 ├── sqlite_util.py       # SQLite ユーティリティ
 ├── rpi.py               # Raspberry Pi GPIO ユーティリティ
 ├── footprint.py         # タイムスタンプベースのマーカー
@@ -115,6 +115,7 @@ tests/
 └── fixtures/
     ├── config.example.yaml  # テスト用設定例
     ├── weather/yahoo/   # Yahoo 天気のページの見本（レイアウトごとに 1 つ）
+    ├── weather/jma/     # 気象庁の警報・注意報のデータと、区域の一覧の見本
     └── chrome/test/     # Selenium プロファイル
 
 reports/                 # テスト実行時に自動生成（.gitignore 対象）

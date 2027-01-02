@@ -8,7 +8,8 @@ Usage:
 Options:
   -c CONFIG         : CONFIG を設定ファイルとして読み込んで実行します。
                       [default: tests/fixtures/config.example.yaml]
-  -t TYPE           : テストする機能を指定します。(all, yahoo, clothing, wbgt, sunset, tenki) [default: all]
+  -t TYPE           : テストする機能を指定します。(all, yahoo, clothing, wbgt, sunset, tenki, warning)
+                      [default: all]
   -n COUNT          : Yahoo天気の取得を繰り返す回数を指定します。
                       (レイアウトが混在して配信されていないかを確認できます) [default: 1]
   -d DUMP_DIR       : Yahoo天気のページを解析できなかった場合に、ページを保存するディレクトリを指定します。
@@ -19,12 +20,14 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import enum
 import json
 import logging
 import pathlib
 import re
 import ssl
 import tempfile
+import urllib.error
 import urllib.request
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -143,6 +146,54 @@ class SunsetResult:
 
     today: str
     tomorrow: str
+
+
+class WarningKind(enum.Enum):
+    """警報・注意報の種類"""
+
+    RAIN = "rain"  # 大雨
+    LANDSLIDE = "landslide"  # 土砂災害
+    STORM_SURGE = "storm_surge"  # 高潮
+    WIND = "wind"  # 暴風・強風
+    WIND_SNOW = "wind_snow"  # 暴風雪・風雪
+    SNOW = "snow"  # 大雪
+    WAVE = "wave"  # 波浪
+    THUNDER = "thunder"  # 雷
+    SNOW_MELTING = "snow_melting"  # 融雪
+    FOG = "fog"  # 濃霧
+    DRY = "dry"  # 乾燥
+    AVALANCHE = "avalanche"  # なだれ
+    COLD = "cold"  # 低温
+    FROST = "frost"  # 霜
+    ICE_ACCRETION = "ice_accretion"  # 着氷
+    SNOW_ACCRETION = "snow_accretion"  # 着雪
+
+
+class WarningLevel(enum.IntEnum):
+    """警報・注意報の段階 (値は、大雨などに付く警戒レベルの数字に合わせてある)"""
+
+    ADVISORY = 2  # 注意報
+    WARNING = 3  # 警報
+    DANGER = 4  # 危険警報
+    EMERGENCY = 5  # 特別警報
+
+
+@dataclass(frozen=True)
+class WarningData:
+    """発表中の警報・注意報"""
+
+    kind: WarningKind
+    level: WarningLevel
+    name: str
+
+
+@dataclass(frozen=True)
+class WarningResult:
+    """警報・注意報の取得結果"""
+
+    area_code: str
+    # NOTE: 段階の高い順。同じ段階の中では WarningKind の定義順
+    warnings: list[WarningData] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -818,6 +869,180 @@ def get_precip_by_hour_tenki(tenki_config: dict[str, Any]) -> TenkiResult:
     )
 
 
+# NOTE: 気象庁の警報・注意報のデータ。府県予報区ごとのファイルに、電文の種類ごとの最新の電文が
+# 並んでいる。2026 年 5 月の防災気象情報の見直しで場所と形式が変わった (以前の
+# .../data/warning/{コード}.json は、応答はするが中身が 2026-05-28 で止まっている)。
+JMA_WARNING_URL: str = "https://www.jma.go.jp/bosai/warning/data/r8/{office_code}.json"
+# NOTE: 区域の一覧 (市区町村 → 府県予報区 の対応を引くのに使う)
+JMA_AREA_URL: str = "https://www.jma.go.jp/bosai/common/const/area.json"
+
+# NOTE: 気象庁の警報・注意報のコード (気象庁の「警報・注意報」のページが使っている対応)。
+# 大雨・土砂災害・高潮は、警戒レベル 2〜5 に対応する 4 段階 (注意報・警報・危険警報・特別警報)。
+# 河川の氾濫は川ごとの別のデータなので、ここには含まれない。
+_JMA_WARNING_CODE: dict[str, WarningData] = {
+    "33": WarningData(WarningKind.RAIN, WarningLevel.EMERGENCY, "大雨特別警報"),
+    "43": WarningData(WarningKind.RAIN, WarningLevel.DANGER, "大雨危険警報"),
+    "03": WarningData(WarningKind.RAIN, WarningLevel.WARNING, "大雨警報"),
+    "10": WarningData(WarningKind.RAIN, WarningLevel.ADVISORY, "大雨注意報"),
+    "39": WarningData(WarningKind.LANDSLIDE, WarningLevel.EMERGENCY, "土砂災害特別警報"),
+    "49": WarningData(WarningKind.LANDSLIDE, WarningLevel.DANGER, "土砂災害危険警報"),
+    "09": WarningData(WarningKind.LANDSLIDE, WarningLevel.WARNING, "土砂災害警報"),
+    "29": WarningData(WarningKind.LANDSLIDE, WarningLevel.ADVISORY, "土砂災害注意報"),
+    "38": WarningData(WarningKind.STORM_SURGE, WarningLevel.EMERGENCY, "高潮特別警報"),
+    "48": WarningData(WarningKind.STORM_SURGE, WarningLevel.DANGER, "高潮危険警報"),
+    "08": WarningData(WarningKind.STORM_SURGE, WarningLevel.WARNING, "高潮警報"),
+    "19": WarningData(WarningKind.STORM_SURGE, WarningLevel.ADVISORY, "高潮注意報"),
+    "35": WarningData(WarningKind.WIND, WarningLevel.EMERGENCY, "暴風特別警報"),
+    "05": WarningData(WarningKind.WIND, WarningLevel.WARNING, "暴風警報"),
+    "15": WarningData(WarningKind.WIND, WarningLevel.ADVISORY, "強風注意報"),
+    "32": WarningData(WarningKind.WIND_SNOW, WarningLevel.EMERGENCY, "暴風雪特別警報"),
+    "02": WarningData(WarningKind.WIND_SNOW, WarningLevel.WARNING, "暴風雪警報"),
+    "13": WarningData(WarningKind.WIND_SNOW, WarningLevel.ADVISORY, "風雪注意報"),
+    "36": WarningData(WarningKind.SNOW, WarningLevel.EMERGENCY, "大雪特別警報"),
+    "06": WarningData(WarningKind.SNOW, WarningLevel.WARNING, "大雪警報"),
+    "12": WarningData(WarningKind.SNOW, WarningLevel.ADVISORY, "大雪注意報"),
+    "37": WarningData(WarningKind.WAVE, WarningLevel.EMERGENCY, "波浪特別警報"),
+    "07": WarningData(WarningKind.WAVE, WarningLevel.WARNING, "波浪警報"),
+    "16": WarningData(WarningKind.WAVE, WarningLevel.ADVISORY, "波浪注意報"),
+    "14": WarningData(WarningKind.THUNDER, WarningLevel.ADVISORY, "雷注意報"),
+    "17": WarningData(WarningKind.SNOW_MELTING, WarningLevel.ADVISORY, "融雪注意報"),
+    "20": WarningData(WarningKind.FOG, WarningLevel.ADVISORY, "濃霧注意報"),
+    "21": WarningData(WarningKind.DRY, WarningLevel.ADVISORY, "乾燥注意報"),
+    "22": WarningData(WarningKind.AVALANCHE, WarningLevel.ADVISORY, "なだれ注意報"),
+    "23": WarningData(WarningKind.COLD, WarningLevel.ADVISORY, "低温注意報"),
+    "24": WarningData(WarningKind.FROST, WarningLevel.ADVISORY, "霜注意報"),
+    "25": WarningData(WarningKind.ICE_ACCRETION, WarningLevel.ADVISORY, "着氷注意報"),
+    "26": WarningData(WarningKind.SNOW_ACCRETION, WarningLevel.ADVISORY, "着雪注意報"),
+}
+
+# NOTE: 解除された警報・注意報も、次の電文が出るまでこの状態でデータに残る
+_JMA_WARNING_STATUS_CLEARED: str = "解除"
+
+
+def _fetch_json(url: str) -> Any:
+    logging.debug("fetch %s", url)
+
+    with urllib.request.urlopen(url, timeout=TIMEOUT_SEC) as response:  # noqa: S310
+        return json.loads(response.read().decode("utf-8"))
+
+
+def parse_office_code_jma(area: dict[str, Any], area_code: str) -> str:
+    """気象庁の区域の一覧から、市区町村が属する府県予報区のコードを求める
+
+    Args:
+        area: 区域の一覧 (JMA_AREA_URL の内容)
+        area_code: 市区町村のコード
+
+    Returns:
+        府県予報区のコード
+
+    Raises:
+        ValueError: 区域の一覧に、その市区町村のコードが無い
+    """
+    if area_code not in area["class20s"]:
+        raise ValueError(f"気象庁の区域の一覧に、市区町村のコード {area_code} がありません")
+
+    class15_code = area["class20s"][area_code]["parent"]
+    class10_code = area["class15s"][class15_code]["parent"]
+
+    return area["class10s"][class10_code]["parent"]
+
+
+def parse_warning_jma(report_list: list[dict[str, Any]], area_code: str) -> list[WarningData]:
+    """気象庁の警報・注意報のデータから、指定した市区町村に発表中のものを取り出す
+
+    Args:
+        report_list: 府県予報区ごとの警報・注意報のデータ (JMA_WARNING_URL の内容)
+        area_code: 市区町村のコード
+
+    Returns:
+        発表中の警報・注意報 (段階の高い順。同じ段階の中では WarningKind の定義順)
+
+    Raises:
+        ValueError: その市区町村に、対応を知らないコードの警報・注意報が出ている
+    """
+    warning_by_code: dict[str, WarningData] = {}
+    for report in report_list:
+        for item in report["warning"].get("class20Items", []):
+            if item["areaCode"] != area_code:
+                continue
+            for kind in item["kinds"]:
+                # NOTE: 何も発表されていない区域には、コードの無い項目が 1 つだけ入っている
+                if "code" not in kind or kind["status"] == _JMA_WARNING_STATUS_CLEARED:
+                    continue
+                code = kind["code"]
+                if code not in _JMA_WARNING_CODE:
+                    raise ValueError(
+                        f"気象庁の警報・注意報のコード {code} ({kind['status']}) の対応が分かりません"
+                    )
+                warning_by_code[code] = _JMA_WARNING_CODE[code]
+
+    kind_order = list(WarningKind)
+
+    return sorted(warning_by_code.values(), key=lambda data: (-data.level, kind_order.index(data.kind)))
+
+
+def _load_office_code(cache_path: pathlib.Path) -> dict[str, str]:
+    """覚えておいた府県予報区のコード (市区町村のコード → 府県予報区のコード) を読み込む"""
+    if not cache_path.exists():
+        return {}
+
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logging.warning("Failed to load office code cache (%s), ignored", cache_path, exc_info=True)
+        return {}
+
+    if not isinstance(cache, dict) or not all(isinstance(code, str) for code in cache.values()):
+        logging.warning("Office code cache (%s) is broken, ignored", cache_path)
+        return {}
+
+    return cache
+
+
+def _store_office_code(cache_path: pathlib.Path, cache: dict[str, str]) -> None:
+    """府県予報区のコードをファイルに覚えておく。書けない場合は警告だけを記録する"""
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        # NOTE: 書きかけのファイルを読まれないよう、別名で書いてから置き換える
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=cache_path.parent, prefix=f"{cache_path.name}.", delete=False
+        ) as f:
+            json.dump(cache, f)
+        pathlib.Path(f.name).replace(cache_path)
+    except OSError:
+        logging.warning("Failed to store office code cache (%s)", cache_path, exc_info=True)
+
+
+def get_warning_jma(area_code: str, cache_path: pathlib.Path | None = None) -> WarningResult:
+    """気象庁から、市区町村に発表中の警報・注意報を取得する
+
+    Args:
+        area_code: 市区町村のコード。気象庁の「警報・注意報」のページで市区町村を選んだときの
+            URL に含まれる area_code (例: 東京都渋谷区は 1311300)
+        cache_path: 市区町村が属する府県予報区のコードを覚えておくファイル。指定すると、
+            区域の一覧 (約 260KB) を取得するのが、その市区町村について最初の 1 回だけになる
+
+    Returns:
+        警報・注意報の取得結果
+
+    Raises:
+        ValueError: 市区町村のコードが区域の一覧に無い、または対応を知らないコードの警報・注意報が出ている
+    """
+    cache = _load_office_code(cache_path) if cache_path is not None else {}
+
+    if area_code in cache:
+        office_code = cache[area_code]
+    else:
+        office_code = parse_office_code_jma(_fetch_json(JMA_AREA_URL), area_code)
+        if cache_path is not None:
+            _store_office_code(cache_path, {**cache, area_code: office_code})
+
+    report_list = _fetch_json(JMA_WARNING_URL.format(office_code=office_code))
+
+    return WarningResult(area_code=area_code, warnings=parse_warning_jma(report_list, area_code))
+
+
 if __name__ == "__main__":
     # TEST Code
     import docopt
@@ -942,6 +1167,22 @@ if __name__ == "__main__":
         except Exception:
             logging.exception("Failed to get tenki.jp data")
 
+    def test_warning() -> None:
+        """気象庁から警報・注意報を取得するテスト"""
+        logging.info("=" * 60)
+        logging.info("Testing: get_warning_jma")
+        logging.info("=" * 60)
+        try:
+            area_code = config["warning"]["data"]["jma"]["area_code"]
+            result = get_warning_jma(area_code)
+            logging.info(
+                "Warnings: %s",
+                ", ".join(f"{data.name} (level {data.level.value})" for data in result.warnings) or "none",
+            )
+            logging.info("Result:\n%s", my_lib.pretty.format(result))
+        except (urllib.error.URLError, TimeoutError, LookupError, ValueError):
+            logging.exception("Failed to get warning")
+
     # テスト実行
     if test_type in ("all", "yahoo"):
         test_yahoo_weather()
@@ -957,6 +1198,9 @@ if __name__ == "__main__":
 
     if test_type in ("all", "tenki"):
         test_tenki()
+
+    if test_type in ("all", "warning"):
+        test_warning()
 
     logging.info("=" * 60)
     logging.info("All tests completed")

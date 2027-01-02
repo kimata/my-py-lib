@@ -33,6 +33,12 @@ wbgt:
 tenki:
     url: https://tenki.jp/forecast/3/16/4410/13113/1hour.html
 
+warning:
+    data:
+        jma:
+            # 気象庁の「警報・注意報」のページで市区町村を選んだときの URL に含まれる area_code
+            area_code: "1311300"
+
 slack:
     bot_token: xoxb-000000000000-0000000000000-000000000000000000000000
 
